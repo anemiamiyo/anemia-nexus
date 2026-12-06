@@ -21,7 +21,7 @@
 | 工具 | 职责 |
 |---|---|
 | `status` | 项目概览、索引状态、staleness、覆盖范围、引导态、二进制自检、能力声明 |
-| `search` | 按名称 / 类型 / 路径检索符号与 API |
+| `search` | 模糊检索符号、路径与文件名；支持 glob 与不完整符号，返回 `items` + `files` |
 | `symbol` | 符号详情：签名、可见性、Surface 归属、身份置信度、组件 Props/Emits/Slots |
 | `references` | 引用全集（按 certain / heuristic / dynamicUnresolved 三分类计数） |
 | `deps` | 依赖与架构模块信息 |
@@ -202,5 +202,17 @@ nex print skill   # 核对打印内容与仓库文件一致
 
 禁止事项：不得自动创建或修改 AGENTS.md、`.mcp.json`、平台配置文件与 skills 目录；不得在用户未显式指示时执行任何写入类命令；用户说「帮我装上」时，应输出具体命令与目标路径，待用户确认后再执行。
 
-验收：执行任一打印命令后，工作区不得出现新增未跟踪文件（`git status --porcelain` 为空）。---
+验收：执行任一打印命令后，工作区不得出现新增未跟踪文件（`git status --porcelain` 为空）。
+
+---
+
+## 0.1.0 实现补充：MCP `search` 的模糊检索
+
+`search` 工具的参数 `term` 描述扩展为“符号片段、路径或 glob”，`path` 描述扩展为“前缀或 glob”。返回体在原有信封字段外新增：
+
+- `files`：匹配的文件条目（`path`、`language`、`match`、`score`），与 `items` 分开，不混入符号数组；
+- `query`：`{ term, mode, pathFilter, fuzzy }`，让 Agent 知道这次按符号、路径、文件名还是 glob 解释；
+- `counts.symbols` / `counts.files`：分别计数。
+
+约束不变：模糊匹配只用于找候选，不能替代 `references` / `impact` 的确定性证据；`lines` 通道仍无 ANSI；8 个工具数量不变，不新增文件搜索工具。
 

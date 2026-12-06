@@ -51,6 +51,25 @@ export interface CliContext {
 
 const FORMATS: readonly OutputFormat[] = ['pretty', 'lines', 'json', 'markdown'];
 
+/**
+ * Resolve the color decision in one place. `--color always` deliberately wins
+ * over `NO_COLOR`, because it is the explicit escape hatch for terminals or
+ * wrappers that export `NO_COLOR` globally (a common reason a human terminal
+ * looks entirely white). `FORCE_COLOR` is still honored for piped output.
+ */
+export function resolveColor(option: string | boolean | undefined, isTTY: boolean): boolean {
+  if (option === false || option === 'never') return false;
+  if (option === 'always') return true;
+  const noColor = process.env.NO_COLOR !== undefined && process.env.NO_COLOR !== '0';
+  const forceColor = process.env.FORCE_COLOR !== undefined && process.env.FORCE_COLOR !== '0';
+  if (forceColor) return true;
+  return isTTY && !noColor;
+}
+
+export function autoColor(): boolean {
+  return resolveColor(undefined, process.stdout.isTTY === true);
+}
+
 function parseFormat(value: string, source: string): OutputFormat {
   if ((FORMATS as readonly string[]).includes(value)) return value as OutputFormat;
   throw nexusError('E00', `invalid ${source}`, {
@@ -140,8 +159,6 @@ export function createContext(options: RawGlobalOptions): CliContext {
   const format =
     explicitFormat ?? envFormat() ?? configFormat(projectRoot) ?? (isTTY ? 'pretty' : 'lines');
 
-  const noColor = options.color === false || process.env.NO_COLOR !== undefined;
-  const colorMode = typeof options.color === 'string' ? options.color : 'auto';
   if (options.color !== undefined && typeof options.color === 'string') {
     if (!['auto', 'always', 'never'].includes(options.color)) {
       throw nexusError('E00', 'invalid --color', {
@@ -151,7 +168,7 @@ export function createContext(options: RawGlobalOptions): CliContext {
       });
     }
   }
-  const color = !noColor && (colorMode === 'always' || (colorMode === 'auto' && isTTY));
+  const color = resolveColor(options.color, isTTY);
 
   const widthOption = parsePositiveInt(options.width, '--width');
   let width = widthOption ?? 120;

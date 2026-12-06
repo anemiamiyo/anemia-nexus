@@ -263,12 +263,15 @@ export function registerTools(
   server.registerTool(
     'search',
     {
-      title: 'Search symbols',
-      description: 'Search symbols and APIs by name, kind or path prefix.',
+      title: 'Search symbols, files and paths',
+      description:
+        'Fuzzy search over symbols, project paths and filenames. Globs such as src/**/*.ts and *.vue are supported; symbol names may be partial.',
       inputSchema: z.object({
-        term: z.string(),
+        term: z
+          .string()
+          .describe('symbol fragment, path or glob (e.g. useOver, src/**/*.ts, *.vue)'),
         type: z.string().optional().describe('symbol kind'),
-        path: z.string().optional().describe('project-relative path prefix'),
+        path: z.string().optional().describe('project-relative path prefix or glob'),
         public: z.boolean().optional(),
         internal: z.boolean().optional(),
         root: rootSchema,
@@ -284,7 +287,7 @@ export function registerTools(
         if (term.trim() === '') {
           throw nexusError('E00', 'search requires a term', {
             reason: 'the term argument is empty',
-            suggestion: 'Pass a symbol name or substring.',
+            suggestion: 'Pass a symbol fragment, a path or a glob such as src/**/*.ts or *.vue.',
           });
         }
         if (input.public === true && input.internal === true) {
@@ -309,7 +312,13 @@ export function registerTools(
             publicOnly: input.public === true ? true : input.internal === true ? false : undefined,
           },
         );
-        return { ...result.envelope, command: 'search', notes: result.notes };
+        return {
+          ...result.envelope,
+          command: 'search',
+          files: result.files,
+          query: result.query,
+          notes: result.notes,
+        };
       });
     },
   );

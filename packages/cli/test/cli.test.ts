@@ -249,6 +249,39 @@ describe('lifecycle commands', () => {
       expect(pretty.code).toBe(0);
       expect(pretty.stdout).not.toContain('\u001b');
       expect(pretty.stdout.split('\n').filter((line) => /^\s*src\//.test(line))).toHaveLength(7);
+
+      const fuzzySymbol = await runCli(['search', 'useAl', '--format', 'json'], directory);
+      expect(fuzzySymbol.code).toBe(0);
+      const fuzzySymbolPayload = JSON.parse(fuzzySymbol.stdout) as {
+        items: Array<{ nameChain: string }>;
+      };
+      expect(fuzzySymbolPayload.items.some((item) => item.nameChain === 'useAll')).toBe(true);
+
+      const fuzzyFile = await runCli(['search', 'consumer.ts', '--format', 'json'], directory);
+      expect(fuzzyFile.code).toBe(0);
+      const fuzzyFilePayload = JSON.parse(fuzzyFile.stdout) as {
+        files: Array<{ path: string; match: string }>;
+      };
+      expect(fuzzyFilePayload.files.some((file) => file.path === 'src/consumer.ts')).toBe(true);
+
+      const fuzzyGlob = await runCli(['search', 'src/**/*.ts', '--format', 'json'], directory);
+      expect(fuzzyGlob.code).toBe(0);
+      const fuzzyGlobPayload = JSON.parse(fuzzyGlob.stdout) as {
+        counts: { files: number };
+        files: Array<{ path: string }>;
+      };
+      expect(fuzzyGlobPayload.counts.files).toBeGreaterThan(0);
+      expect(fuzzyGlobPayload.files.every((file) => file.path.endsWith('.ts'))).toBe(true);
+
+      const fuzzyPath = await runCli(
+        ['search', 'trim', '--path', 'src/utils/**', '--format', 'json'],
+        directory,
+      );
+      expect(fuzzyPath.code).toBe(0);
+      const fuzzyPathPayload = JSON.parse(fuzzyPath.stdout) as {
+        items: Array<{ nameChain: string; path: string }>;
+      };
+      expect(fuzzyPathPayload.items.every((item) => item.path.startsWith('src/utils/'))).toBe(true);
     } finally {
       cleanup(directory);
     }

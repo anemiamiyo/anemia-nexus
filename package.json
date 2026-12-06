@@ -1,6 +1,6 @@
 {
   "name": "anemia-nexus-workspace",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "Anemia Nexus — deterministic index-based change audit and API governance workspace",

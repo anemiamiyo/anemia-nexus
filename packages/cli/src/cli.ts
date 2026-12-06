@@ -27,7 +27,6 @@ import {
   runSimilar,
   runAuditDuplicates,
   runContext,
-  type BuildProgressEvent,
   writeBaselineSnapshot,
   diffCurrentSurface,
   type Coverage,
@@ -38,7 +37,13 @@ import {
 import { startMcpServer } from 'anemia-mcp';
 import { Command, CommanderError } from 'commander';
 
-import { BOOLEAN_FLAGS, createContext, type CliContext, type OutputFormat } from './context.js';
+import {
+  autoColor,
+  BOOLEAN_FLAGS,
+  createContext,
+  type CliContext,
+  type OutputFormat,
+} from './context.js';
 import {
   agentsAsset,
   clientTarget,
@@ -49,6 +54,7 @@ import {
   type PrintAsset,
 } from './assets.js';
 import { probeMcpServer, withProbeDirectory } from './mcp-probe.js';
+import { createProgressReporter } from './progress.js';
 import { PACKAGE_NAME, PACKAGE_VERSION, versionText } from './version.js';
 import { renderError, renderOutput } from './render.js';
 
@@ -65,6 +71,18 @@ function fallbackFormat(): OutputFormat {
   return process.stdout.isTTY === true ? 'pretty' : 'lines';
 }
 
+/** Early failures (argument parsing, Node gate) have no CliContext yet. */
+function colorFromArgv(argv: readonly string[]): boolean {
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (argument === '--color=always') return true;
+    if (argument === '--color' && argv[index + 1] === 'always') return true;
+    if (argument === '--color=never' || argument === '--no-color') return false;
+    if (argument === '--color' && argv[index + 1] === 'never') return false;
+  }
+  return autoColor();
+}
+
 function writeStdout(text: string): void {
   process.stdout.write(`${text}\n`);
 }
@@ -73,10 +91,10 @@ function writeStderr(text: string): void {
   process.stderr.write(`${text}\n`);
 }
 
-function reportError(error: unknown, format: OutputFormat): number {
+function reportError(error: unknown, format: OutputFormat, color = autoColor()): number {
   const nexus = mapUnknownError(error);
   const exitCode = nexus.code === 'E23' ? 70 : exitCodeForError(nexus);
-  writeStdout(renderError(nexus, format, exitCode));
+  writeStdout(renderError(nexus, format, exitCode, color));
   return exitCode;
 }
 
@@ -143,16 +161,8 @@ async function execute(command: Command, handler: ActionHandler): Promise<void> 
     }
     process.exitCode = outcome.exitCode;
   } catch (error) {
-    process.exitCode = reportError(error, context.format);
+    process.exitCode = reportError(error, context.format, context.color);
   }
-}
-
-function progressReporter(context: CliContext): (event: BuildProgressEvent) => void {
-  return (event) => {
-    if (context.quiet) return;
-    const prefix = event.rootId === '' ? 'build' : event.rootId;
-    writeStderr(`[${prefix}] ${event.message}`);
-  };
 }
 
 /** Global `--root` / `--roots` for lifecycle commands; undefined means all. */
@@ -281,7 +291,7 @@ export function buildProgram(): Command {
   program
     .name('nex')
     .description(
-      'Anemia Nexus — deterministic index for change audit and API governance (Phase 05)',
+      'Anemia Nexus — deterministic index for change audit and API governance (0.1.0 preview)',
     )
     .version(
       versionString({ projectRoot: process.cwd() }),
@@ -430,13 +440,14 @@ export function buildProgram(): Command {
         projectRoot: context.projectRoot,
         trustConfig: context.trustConfig,
       });
+      const progress = createProgressReporter(context);
       const result = await buildWorkspace({
         projectRoot: context.projectRoot,
         loadedConfig,
-        onProgress: progressReporter(context),
+        onProgress: progress.onProgress,
         serial: opts.serial === true,
         selectedRootIds: selectedRootIds(opts),
-      });
+      }).finally(() => progress.finish());
       const failedRoots = result.failedRoots;
       const coverage = emptyCoverage();
       let symbols = 0;
@@ -514,17 +525,18 @@ export function buildProgram(): Command {
         projectRoot: context.projectRoot,
         trustConfig: context.trustConfig,
       });
+      const progress = createProgressReporter(context);
       const result = await buildWorkspace({
         projectRoot: context.projectRoot,
         loadedConfig,
-        onProgress: progressReporter(context),
+        onProgress: progress.onProgress,
         serial: opts.serial === true,
         mode: 'update',
         selectedRootIds: selectedRootIds(opts),
         forceFull: opts.rebuildAffected === true,
         forcedGlobs: typeof opts.files === 'string' ? [opts.files] : undefined,
         budgetMB,
-      });
+      }).finally(() => progress.finish());
       const coverage = emptyCoverage();
       let symbols = 0;
       let certain = 0;
@@ -599,7 +611,7 @@ export function buildProgram(): Command {
       const opts = command.optsWithGlobals() as Record<string, unknown>;
       if (opts.jsonSchema === true) {
         throw nexusError('E24', 'status output schema is not provided', {
-          reason: 'the versioned status JSON Schema is not part of the Phase 07 deliverable',
+          reason: 'the versioned status JSON Schema is not part of the 0.1.0 deliverable',
           suggestion:
             'Use `nex status --format json` for the current shape, or `nex doctor --schema` for the configuration schema.',
         });
@@ -897,13 +909,20 @@ export function buildProgram(): Command {
   const search = addExamples(
     program
       .command('search [term]')
-      .description('search symbols by name, kind or path')
+      .description('fuzzy search: symbols, paths and filenames (globs allowed)')
       .helpGroup('Query')
       .option('--type <kind>', 'symbol kind')
-      .option('--path <dir>', 'restrict to a path prefix')
+      .option('--path <glob>', 'restrict to a path prefix or glob')
       .option('--public', 'public symbols only')
       .option('--internal', 'internal symbols only'),
-    ['nex search useButton', 'nex search --type fn --path src/'],
+    [
+      'nex search useOver',
+      'nex search "useOver*"',
+      'nex search "src/**/*.ts"',
+      'nex search "*.vue"',
+      'nex search Button.vue',
+      'nex search --type fn --path "src/components/**"',
+    ],
   );
   search.action(async (term: string | undefined, _options, command: Command) => {
     await execute(command, async (context) => {
@@ -930,7 +949,12 @@ export function buildProgram(): Command {
         },
       );
       return {
-        data: { command: 'search', ...envelopeFields(result.envelope) },
+        data: {
+          command: 'search',
+          ...envelopeFields(result.envelope),
+          files: result.files,
+          query: result.query,
+        },
         exitCode: 0,
       };
     });
@@ -952,7 +976,15 @@ export function buildProgram(): Command {
         term ?? '',
         {},
       );
-      return { data: { command: 'search', ...envelopeFields(result.envelope) }, exitCode: 0 };
+      return {
+        data: {
+          command: 'search',
+          ...envelopeFields(result.envelope),
+          files: result.files,
+          query: result.query,
+        },
+        exitCode: 0,
+      };
     });
   });
 
@@ -1590,7 +1622,7 @@ export function buildProgram(): Command {
         throw nexusError('E24', `${name} is not provided`, {
           reason: 'this capability belongs to a later phase',
           suggestion:
-            'Phase 07 does not provide `nex test`; use `npm test` for the repository test suite, or `nex doctor` for diagnosis.',
+            '0.1.0 does not provide `nex test`; use `npm test` for the repository test suite, or `nex doctor` for diagnosis.',
         });
       });
     });
@@ -1624,7 +1656,7 @@ Compatibility aliases (not shown above):
   agents       -> print agents
   skill        -> print skill
 
-Phase 07 implements: init, build, update, status, doctor, symbol, references, search, deps, api-snapshot, api-diff, impact, preflight, postflight, verify, context, similar, audit-duplicates, print, mcp.
+0.1.0 provides: init, build, update, status, doctor, symbol, references, search, deps, api-snapshot, api-diff, impact, preflight, postflight, verify, context, similar, audit-duplicates, print, mcp.
 Other commands return E24 "not provided"; they never return fake data.
 `,
   );
@@ -1657,18 +1689,19 @@ function prevalidateArgv(argv: readonly string[]): void {
 }
 
 export async function run(argv: readonly string[]): Promise<number> {
+  const earlyColor = colorFromArgv(argv);
   if (!nodeVersionSatisfied()) {
     const error = nexusError('E14', 'Node.js version is below the supported minimum', {
       reason: `current ${process.versions.node}, required >= 22.16.0`,
       suggestion: 'Upgrade Node.js to 22.16.0 or newer (nvm install 22.16.0).',
     });
-    writeStdout(renderError(error, fallbackFormat(), 1));
+    writeStdout(renderError(error, fallbackFormat(), 1, earlyColor));
     return 1;
   }
   try {
     prevalidateArgv(argv);
   } catch (error) {
-    return reportError(error, fallbackFormat());
+    return reportError(error, fallbackFormat(), earlyColor);
   }
   const program = buildProgram();
   try {
@@ -1687,9 +1720,9 @@ export async function run(argv: readonly string[]): Promise<number> {
         reason: error.message,
         suggestion: 'Run `nex --help` or `nex <command> --help` for valid arguments.',
       });
-      return reportError(usage, fallbackFormat());
+      return reportError(usage, fallbackFormat(), earlyColor);
     }
-    if (isNexusError(error)) return reportError(error, fallbackFormat());
-    return reportError(error, fallbackFormat());
+    if (isNexusError(error)) return reportError(error, fallbackFormat(), earlyColor);
+    return reportError(error, fallbackFormat(), earlyColor);
   }
 }

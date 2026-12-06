@@ -115,3 +115,23 @@ src/core/useOverlay.ts:42:10  fn  s_7f3k9m2q1x8b4c6d  direct-caller  certain  ty
 
 ---
 
+## 0.1.0 实现补充：pretty 语义色与进度条
+
+本版把 15.7 的“三档语义色”细化为下面的**信息类型色**，仍遵守“颜色不承载唯一信息”的约束；每条着色文本同时保留可读文字（路径、`relationClass`、`status`、`risk` 等），`NO_COLOR` 或色觉障碍下不丢信息。零依赖，直接输出 ANSI 16 色。
+
+| 信息类型 | 颜色 |
+|---|---|
+| 路径 | 青色 |
+| 行号 / 列号 / 计数 | 黄色（计数加粗） |
+| 符号 ID / 指纹 | 灰色 |
+| 符号名 / 结论 / 关键值 | 加粗 |
+| `certain` / `direct` / `pass` / `ok` / `fresh` / `public` | 绿色 |
+| `heuristic` / `warn` / `dirty` / `indexing` / `skipped` / `opaque` | 黄色 |
+| `dynamic-unresolved` / `unresolved` / `fail` / `failed` / `stale` / `breaking` | 红色 |
+| `risk=high/critical` | 红色 |
+| 标签 / 证据 / 说明 | 暗色 |
+
+**颜色开关**：`--color auto` 在 TTY 且未设置 `NO_COLOR` 时启用；`--color always` 显式覆盖 `NO_COLOR`；`--color never` / `--no-color` 关闭。`lines` / `json` / `markdown` 永远无 ANSI。
+
+**进度条**：`build` / `update` 在 `stderr` 为 TTY 时输出单行刷新进度条（`█`/`░` + 百分比 + 已用时间 + 当前 stage 信息），以 120ms 心跳刷新，慢阶段不会看起来像卡死；`root-done` / `root-failed` / `workspace-done` 收尾换行。`--quiet` 或非 TTY 退化为有限阶段行，不进入 stdout，不改变结果字段。
+

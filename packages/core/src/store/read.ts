@@ -242,6 +242,37 @@ export function sampleFilePaths(store: ReadStore, limit = 10): string[] {
   return rows.map((row) => String(row.path ?? ''));
 }
 
+export interface FileRecord {
+  path: string;
+  language: string;
+  sizeBytes: number;
+  status: string;
+  isGenerated: boolean;
+  ownerModule: string | null;
+}
+
+/**
+ * Files for the committed build, used by fuzzy search. Paths are filtered and
+ * ranked in JS because SQLite LIKE cannot express `**` / `?` globs.
+ */
+export function readFileRecords(store: ReadStore, limit = 20000): FileRecord[] {
+  const bounded = Math.min(Math.max(limit, 1), 50000);
+  const rows = store.db
+    .prepare(
+      `select path, language, size_bytes, status, is_generated, owner_module
+       from files where build_id = ? order by path limit ?`,
+    )
+    .all(store.build.buildId, bounded) as Array<Record<string, unknown>>;
+  return rows.map((row) => ({
+    path: String(row.path ?? ''),
+    language: String(row.language ?? ''),
+    sizeBytes: Number(row.size_bytes ?? 0),
+    status: String(row.status ?? ''),
+    isGenerated: Number(row.is_generated ?? 0) === 1,
+    ownerModule: typeof row.owner_module === 'string' ? row.owner_module : null,
+  }));
+}
+
 export function countFiles(store: ReadStore): number {
   const row = store.db.prepare('select count(*) as count from files').get() as { count?: unknown };
   return typeof row.count === 'number' ? row.count : 0;

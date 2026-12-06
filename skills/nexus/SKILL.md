@@ -22,7 +22,7 @@ Nexus 把符号、引用、依赖与变更影响做成**可复核的索引事实
 | 目标 | 工具 | 关键参数 |
 | --- | --- | --- |
 | 状态、覆盖范围、staleness、roots | status | 无 |
-| 按名称/类型/路径查找符号 | search | term, type, path, public/internal |
+| 按名称/类型/路径/文件名模糊查找符号与文件 | search | term（片段/路径/glob）、type、path、public/internal |
 | 单个符号详情（签名、Surface、组件 props/emits/slots） | symbol | identifier, history |
 | 引用全集与三分类计数 | references | identifier, includeHeuristic, noTemplate |
 | 文件/模块/样式/静态调用依赖 | deps | target, type, reverse |

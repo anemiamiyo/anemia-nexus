@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { styleText } from 'node:util';
 
 import type { NexusError } from 'anemia-core';
 import type { OutputFormat } from './context.js';
+import { createStyle, type Style } from './style.js';
 
 export interface RenderInput {
   command: string;
@@ -17,6 +17,8 @@ export interface RenderOptions {
 }
 
 type Row = Record<string, unknown>;
+
+const PLAIN = createStyle(false);
 
 function asRecord(value: unknown): Row | null {
   return typeof value === 'object' && value !== null ? (value as Row) : null;
@@ -43,7 +45,7 @@ function field(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function summaryFields(data: Row): string[] {
+function summaryFields(data: Row, s: Style = PLAIN): string[] {
   const parts: string[] = [];
   const counts = asRecord(data.counts);
   if (counts) {
@@ -61,9 +63,11 @@ function summaryFields(data: Row): string[] {
       'roots',
       'entries',
       'deprecated',
+      'symbols',
+      'files',
     ]) {
       const value = num(counts[key]);
-      if (value !== null) parts.push(`counts.${key}=${value}`);
+      if (value !== null) parts.push(`${s.label(`counts.${key}`)}=${s.num(value)}`);
     }
   }
   const coverage = asRecord(data.coverage);
@@ -79,42 +83,64 @@ function summaryFields(data: Row): string[] {
       'filteredInternal',
     ]) {
       const value = num(coverage[key]);
-      if (value !== null) parts.push(`coverage.${key}=${value}`);
+      if (value !== null) parts.push(`${s.label(`coverage.${key}`)}=${s.num(value)}`);
     }
   }
   for (const key of ['truncated', 'nextCursor', 'staleness', 'buildFingerprint']) {
-    if (key in data) parts.push(`${key}=${field(data[key])}`);
+    if (key in data) {
+      const value = data[key];
+      const rendered =
+        key === 'staleness'
+          ? s.status(String(field(value)))
+          : key === 'buildFingerprint' && typeof value === 'string'
+            ? s.fingerprint(value)
+            : field(value);
+      parts.push(`${s.label(key)}=${rendered}`);
+    }
   }
   const degraded = data.degraded;
-  if (Array.isArray(degraded))
-    parts.push(`degraded=${degraded.length === 0 ? '[]' : degraded.join(',')}`);
+  if (Array.isArray(degraded)) {
+    parts.push(
+      `${s.label('degraded')}=${degraded.length === 0 ? '[]' : degraded.map((entry) => s.warn(String(entry))).join(',')}`,
+    );
+  }
   return parts;
 }
 
-function footer(data: Row): string {
-  const fields = summaryFields(data);
-  return fields.length === 0 ? '' : `summary ${fields.join(' ')}`;
+function footer(data: Row, s: Style = PLAIN): string {
+  const fields = summaryFields(data, s);
+  return fields.length === 0 ? '' : `${s.label('summary')} ${fields.join(' ')}`;
 }
 
-function referenceLines(data: Row): string[] {
+function relativeLocation(item: Row, s: Style, lineKey = 'line', colKey = 'col'): string {
+  return s.location(
+    str(item.path, str(item.sourceFile)),
+    field(item[lineKey]),
+    field(item[colKey]),
+  );
+}
+
+function relationPrefix(item: Row, s: Style): string {
+  return s.prefix(str(item.relationClass, 'certain'));
+}
+
+function referenceLines(data: Row, s: Style = PLAIN): string[] {
   return rowsOf(data).map((item) => {
     const relationClass = str(item.relationClass, 'certain');
-    const prefix =
-      relationClass === 'dynamic-unresolved' ? '!' : relationClass === 'heuristic' ? '?' : ' ';
-    return `${prefix} ${str(item.path)}:${field(item.line)}:${field(item.col)}  ${str(item.kind)}  ${str(item.symbolId)}  ${str(item.reason)}  ${relationClass}  ${str(item.confidence)}`;
+    return `${relationPrefix(item, s)} ${relativeLocation(item, s)}  ${s.kind(str(item.kind))}  ${s.symbol(str(item.symbolId))}  ${s.dim(str(item.reason))}  ${s.relation(relationClass)}  ${s.confidence(str(item.confidence))}`;
   });
 }
 
-function symbolLines(data: Row): string[] {
+function symbolLines(data: Row, s: Style = PLAIN): string[] {
   const lines: string[] = [];
   for (const item of rowsOf(data)) {
     lines.push(
-      `${str(item.path)}:${field(item.startLine)}:${field(item.startCol)}  ${str(item.kind)}  ${str(item.symbolId)}  ${str(item.nameChain)}  ${str(item.identityConfidence)}  ${str(item.surface, 'unknown')}`,
+      `${s.location(str(item.path), field(item.startLine), field(item.startCol))}  ${s.kind(str(item.kind))}  ${s.symbol(str(item.symbolId))}  ${s.bold(str(item.nameChain))}  ${s.status(str(item.identityConfidence))}  ${s.surface(str(item.surface, 'unknown'))}`,
     );
     const api = asRecord(item.api);
     if (api !== null) {
       lines.push(
-        `  surface ${str(api.primaryEvidenceSource)} evidence=${Array.isArray(api.evidenceSources) ? api.evidenceSources.join(',') : ''} exportKind=${str(api.exportKind)} entry=${str(api.entryPath, '-')} condition=${str(api.condition, '-')} stability=${str(api.stability)}`,
+        `  ${s.label('surface')} ${s.bold(str(api.primaryEvidenceSource))} ${s.label('evidence')}=${s.evidence(Array.isArray(api.evidenceSources) ? api.evidenceSources.join(',') : '')} ${s.label('exportKind')}=${s.value(str(api.exportKind))} ${s.label('entry')}=${s.path(str(api.entryPath, '-'))} ${s.label('condition')}=${field(api.condition) === 'null' ? '-' : s.value(str(api.condition, '-'))} ${s.label('stability')}=${s.status(str(api.stability))}`,
       );
     }
     const component = asRecord(item.component);
@@ -124,36 +150,47 @@ function symbolLines(data: Row): string[] {
       const emits = Array.isArray(component.emits) ? component.emits.length : 0;
       const slots = Array.isArray(component.slots) ? component.slots.length : 0;
       lines.push(
-        `  component props=${props} emits=${emits} slots=${slots} propsCoverage=${field(coverage?.resolved ?? 0)}/${field(coverage?.total ?? 0)} source=${str(component.source, 'none')}`,
+        `  ${s.label('component')} ${s.label('props')}=${s.num(props)} ${s.label('emits')}=${s.num(emits)} ${s.label('slots')}=${s.num(slots)} ${s.label('propsCoverage')}=${s.num(coverage?.resolved ?? 0)}/${s.num(coverage?.total ?? 0)} ${s.label('source')}=${s.value(str(component.source, 'none'))}`,
       );
     }
   }
   return lines;
 }
 
-function statusLines(data: Row): string[] {
+function fileLine(item: Row, s: Style = PLAIN): string {
+  const match = str(item.match, 'match');
+  return `${s.path(str(item.path))}  ${s.dim(str(item.language, 'file'))}  ${s.label(match)}  ${s.label('score')}=${s.num(item.score)}`;
+}
+
+function fileLines(data: Row, s: Style = PLAIN): string[] {
+  return rowsOf(data, 'files').map((item) => fileLine(item, s));
+}
+
+function statusLines(data: Row, s: Style = PLAIN): string[] {
   const lines: string[] = [];
-  lines.push(`state ${str(data.state, 'uninitialized')}`);
-  lines.push(`staleness ${str(data.staleness, 'uninitialized')}`);
-  lines.push(`activeRoot ${str(data.activeRoot, '-')}`);
+  lines.push(`${s.label('state')} ${s.status(str(data.state, 'uninitialized'))}`);
+  lines.push(`${s.label('staleness')} ${s.status(str(data.staleness, 'uninitialized'))}`);
+  lines.push(`${s.label('activeRoot')} ${s.bold(str(data.activeRoot, '-'))}`);
   for (const root of rowsOf(data, 'roots')) {
     lines.push(
-      `root ${str(root.rootId)}  ${str(root.rootPath)}  ${str(root.state)}/${str(root.staleness)}  files=${field(root.files)} symbols=${field(root.symbols)} refs=${field(root.references)} deps=${field(root.dependencies)} calls=${field(root.calls)} tests=${field(root.tests)}  build=${str(root.buildFingerprintPrefix, '-')}  surface=${field(root.surfaceEntries)}`,
+      `${s.label('root')} ${s.bold(str(root.rootId))}  ${s.path(str(root.rootPath))}  ${s.status(str(root.state))}/${s.status(str(root.staleness))}  ${s.label('files')}=${s.num(root.files)} ${s.label('symbols')}=${s.num(root.symbols)} ${s.label('refs')}=${s.num(root.references)} ${s.label('deps')}=${s.num(root.dependencies)} ${s.label('calls')}=${s.num(root.calls)} ${s.label('tests')}=${s.num(root.tests)}  ${s.label('build')}=${s.fingerprint(str(root.buildFingerprintPrefix, '-'))}  ${s.label('surface')}=${s.num(root.surfaceEntries)}`,
     );
     if (Array.isArray(root.staleReason) && root.staleReason.length > 0) {
-      lines.push(`  staleReason ${root.staleReason.map((entry) => String(entry)).join(', ')}`);
+      lines.push(
+        `  ${s.label('staleReason')} ${root.staleReason.map((entry) => s.warn(String(entry))).join(', ')}`,
+      );
     }
     const vue = asRecord(root.vue);
     if (vue !== null) {
       lines.push(
-        `  vue files=${field(vue.files)} projected=${field(vue.projected)} components=${field(vue.components)} mapped=${field(vue.mappedSymbols)} unmapped=${field(vue.unmappedSymbols)} filteredInternal=${field(vue.filteredInternal)}`,
+        `  ${s.label('vue')} ${s.label('files')}=${s.num(vue.files)} ${s.label('projected')}=${s.num(vue.projected)} ${s.label('components')}=${s.num(vue.components)} ${s.label('mapped')}=${s.num(vue.mappedSymbols)} ${s.label('unmapped')}=${s.num(vue.unmappedSymbols)} ${s.label('filteredInternal')}=${s.num(vue.filteredInternal)}`,
       );
     }
   }
   const capabilities = asRecord(data.capabilities);
   if (capabilities) {
     lines.push(
-      `capabilities styleDependency=${field(capabilities.styleDependency)} styleSelector=${field(capabilities.styleSelector)} htmlFileRef=${field(capabilities.htmlFileRef)} vue=${field(capabilities.vue)} templateReferences=${field(capabilities.templateReferences)} apiSurface=${field(capabilities.apiSurface)} dependencyGraph=${field(capabilities.dependencyGraph)} callGraph=${field(capabilities.callGraph)} architectureRules=${field(capabilities.architectureRules)} incremental=${field(capabilities.incremental)} mcpFormats=${field(capabilities.mcpFormats)}`,
+      `${s.label('capabilities')} ${s.label('styleDependency')}=${s.value(field(capabilities.styleDependency))} ${s.label('styleSelector')}=${s.value(field(capabilities.styleSelector))} ${s.label('htmlFileRef')}=${s.value(field(capabilities.htmlFileRef))} ${s.label('vue')}=${s.value(field(capabilities.vue))} ${s.label('templateReferences')}=${s.value(field(capabilities.templateReferences))} ${s.label('apiSurface')}=${s.value(field(capabilities.apiSurface))} ${s.label('dependencyGraph')}=${s.value(field(capabilities.dependencyGraph))} ${s.label('callGraph')}=${s.value(field(capabilities.callGraph))} ${s.label('architectureRules')}=${s.value(field(capabilities.architectureRules))} ${s.label('incremental')}=${s.value(field(capabilities.incremental))} ${s.label('mcpFormats')}=${s.value(field(capabilities.mcpFormats))}`,
     );
   }
   const onboarding = asRecord(data.onboarding);
@@ -162,145 +199,159 @@ function statusLines(data: Row): string[] {
     if (environment !== null) {
       const tsconfig = asRecord(environment.tsconfig);
       lines.push(
-        `onboarding node=${str(environment.nodeVersion)} satisfied=${field(environment.nodeSatisfied)} config=${str(environment.configKind)} needsTrust=${field(environment.needsTrust)} tsconfig=${tsconfig?.found === true ? str(tsconfig.path) : 'missing'} git=${str(environment.git)} typecheck=${str(environment.typecheck)}`,
+        `${s.label('onboarding')} ${s.label('node')}=${s.value(str(environment.nodeVersion))} ${s.label('satisfied')}=${s.status(field(environment.nodeSatisfied) === 'true' ? 'pass' : 'fail')} ${s.label('config')}=${s.value(str(environment.configKind))} ${s.label('needsTrust')}=${s.value(field(environment.needsTrust))} ${s.label('tsconfig')}=${tsconfig?.found === true ? s.path(str(tsconfig.path)) : s.warn('missing')} ${s.label('git')}=${s.value(str(environment.git))} ${s.label('typecheck')}=${s.status(str(environment.typecheck))}`,
       );
     }
     for (const candidate of Array.isArray(onboarding.candidates) ? onboarding.candidates : []) {
       const entry = asRecord(candidate);
       if (entry === null) continue;
       lines.push(
-        `onboarding candidate ${str(entry.rootId)}  ${str(entry.rootPath)}  indexable=${field(entry.indexable)}`,
+        `${s.label('onboarding candidate')} ${s.bold(str(entry.rootId))}  ${s.path(str(entry.rootPath))}  ${s.label('indexable')}=${s.value(field(entry.indexable))}`,
       );
     }
     const estimate = asRecord(onboarding.estimateSeconds);
     if (estimate !== null) {
       lines.push(
-        `onboarding estimate ${field(estimate.min)}-${field(estimate.max)}s basis=${str(estimate.basis)}`,
+        `${s.label('onboarding estimate')} ${s.num(estimate.min)}-${s.num(estimate.max)}s ${s.label('basis')}=${s.dim(str(estimate.basis))}`,
       );
     }
     for (const command of Array.isArray(onboarding.nextCommands) ? onboarding.nextCommands : []) {
-      lines.push(`onboarding next ${String(command)}`);
+      lines.push(`${s.label('onboarding next')} ${s.value(String(command))}`);
     }
     for (const asset of Array.isArray(onboarding.assets) ? onboarding.assets : []) {
-      lines.push(`onboarding asset ${String(asset)}`);
+      lines.push(`${s.label('onboarding asset')} ${s.value(String(asset))}`);
     }
   }
   for (const step of Array.isArray(data.guidance) ? data.guidance : []) {
-    lines.push(`next ${String(step)}`);
+    lines.push(`${s.label('next')} ${s.value(String(step))}`);
   }
   validateLineLength(lines, 0);
   return lines;
 }
 
-function doctorLines(data: Row): string[] {
+function doctorLines(data: Row, s: Style = PLAIN): string[] {
   const lines = rowsOf(data, 'checks').map(
-    (check) => `${str(check.status)}  ${str(check.id)}  ${str(check.detail)}`,
+    (check) =>
+      `${s.status(str(check.status))}  ${s.bold(str(check.id))}  ${s.dim(str(check.detail))}`,
   );
   const repair = asRecord(data.repair);
   if (repair !== null) {
     if (repair.skipped === true) {
-      lines.push('repair skipped (not confirmed)');
+      lines.push(`${s.warn('repair skipped')} ${s.dim('(not confirmed)')}`);
     } else {
       for (const actionEntry of Array.isArray(repair.actions) ? repair.actions : []) {
         const action = asRecord(actionEntry);
         if (action === null) continue;
-        lines.push(`repair ${str(action.status)}  ${str(action.id)}  ${str(action.detail)}`);
+        lines.push(
+          `${s.label('repair')} ${s.status(str(action.status))}  ${s.bold(str(action.id))}  ${s.dim(str(action.detail))}`,
+        );
       }
       const removed = Array.isArray(repair.removedOrphans) ? repair.removedOrphans : [];
-      if (removed.length > 0) lines.push(`repair removedOrphans=${removed.join(',')}`);
+      if (removed.length > 0) {
+        lines.push(
+          `${s.label('repair removedOrphans')}=${removed.map((entry) => s.path(String(entry))).join(',')}`,
+        );
+      }
     }
   }
   const summary = asRecord(data.summary);
   if (summary) {
     lines.push(
-      `summary pass=${field(summary.pass)} warn=${field(summary.warn)} fail=${field(summary.fail)}`,
+      `${s.label('summary')} ${s.status('pass')}=${s.num(summary.pass)} ${s.status('warn')}=${s.num(summary.warn)} ${s.status('fail')}=${s.num(summary.fail)}`,
     );
   }
   return lines;
 }
 
-function initLines(data: Row): string[] {
+function initLines(data: Row, s: Style = PLAIN): string[] {
   const lines: string[] = [];
-  lines.push(`selected ${Array.isArray(data.selected) ? data.selected.join(',') : ''}`);
-  lines.push(`written ${field(data.written)}`);
+  const selected = Array.isArray(data.selected) ? data.selected : [];
+  lines.push(`${s.label('selected')} ${selected.map((entry) => s.bold(String(entry))).join(', ')}`);
+  lines.push(`${s.label('written')} ${s.value(field(data.written))}`);
   for (const candidate of rowsOf(data, 'candidates')) {
     lines.push(
-      `candidate ${str(candidate.rootId)}  ${str(candidate.rootPath)}  indexable=${field(candidate.indexable)}  typecheck=${str(candidate.typecheck, 'not-run')}`,
+      `${s.label('candidate')} ${s.bold(str(candidate.rootId))}  ${s.path(str(candidate.rootPath))}  ${s.label('indexable')}=${s.value(field(candidate.indexable))}  ${s.label('typecheck')}=${s.status(str(candidate.typecheck, 'not-run'))}`,
     );
   }
-  for (const message of Array.isArray(data.messages) ? data.messages : [])
-    lines.push(`message ${String(message)}`);
+  for (const message of Array.isArray(data.messages) ? data.messages : []) {
+    lines.push(`${s.label('message')} ${s.dim(String(message))}`);
+  }
   return lines;
 }
 
-function apiSnapshotLines(data: Row): string[] {
+function apiSnapshotLines(data: Row, s: Style = PLAIN): string[] {
   const lines: string[] = [];
   lines.push(
-    `baseline ${str(data.path, '-')} hash=${str(data.surfaceHash, '-')} overwritten=${field(data.overwritten)}`,
+    `${s.label('baseline')} ${s.path(str(data.path, '-'))} ${s.label('hash')}=${s.fingerprint(str(data.surfaceHash, '-'))} ${s.label('overwritten')}=${s.value(field(data.overwritten))}`,
   );
   for (const root of rowsOf(data, 'roots')) {
     lines.push(
-      `root ${str(root.rootId)}  entries=${field(root.entries)} internal=${field(root.internal)} opaque=${field(root.opaque)} deprecated=${field(root.deprecated)} hash=${str(root.surfaceHash, '-')}`,
+      `${s.label('root')} ${s.bold(str(root.rootId))}  ${s.label('entries')}=${s.num(root.entries)} ${s.label('internal')}=${s.num(root.internal)} ${s.label('opaque')}=${s.num(root.opaque)} ${s.label('deprecated')}=${s.num(root.deprecated)} ${s.label('hash')}=${s.fingerprint(str(root.surfaceHash, '-'))}`,
     );
   }
   return lines;
 }
 
-function apiDiffLines(data: Row): string[] {
+function apiDiffLines(data: Row, s: Style = PLAIN): string[] {
   const lines = rowsOf(data).map((item) => {
     const before = asRecord(item.before);
     const after = asRecord(item.after);
-    return `${str(item.severity)}  ${str(item.code)}  ${str(item.rootId)}  ${str(item.name)}  ${str(item.entryPath, '-')}#${str(item.condition, '-')}  ${str(item.rationale)}${before === null && after !== null ? ' [added]' : before !== null && after === null ? ' [removed]' : ''}`;
+    return `${s.severity(str(item.severity))}  ${s.bold(str(item.code))}  ${s.bold(str(item.rootId))}  ${s.value(str(item.name))}  ${s.path(`${str(item.entryPath, '-')}#${str(item.condition, '-')}`)}  ${s.dim(str(item.rationale))}${before === null && after !== null ? ` ${s.ok('[added]')}` : before !== null && after === null ? ` ${s.error('[removed]')}` : ''}`;
   });
   const counts = asRecord(data.counts);
   if (counts) {
     lines.push(
-      `summary breaking=${field(counts.breaking)} additive=${field(counts.additive)} internal=${field(counts.internal)} ambiguous=${field(counts.ambiguous)} total=${field(counts.total)} failOn=${str(data.failOn)}`,
+      `${s.label('summary')} ${s.label('breaking')}=${s.num(counts.breaking)} ${s.label('additive')}=${s.num(counts.additive)} ${s.label('internal')}=${s.num(counts.internal)} ${s.label('ambiguous')}=${s.num(counts.ambiguous)} ${s.label('total')}=${s.num(counts.total)} ${s.label('failOn')}=${s.value(str(data.failOn))}`,
     );
   }
   return lines;
 }
 
-function buildLines(data: Row): string[] {
+function buildLines(data: Row, s: Style = PLAIN): string[] {
   const lines: string[] = [];
   for (const root of rowsOf(data, 'roots')) {
     if (root.ok === true) {
       lines.push(
-        `root ${str(root.rootId)}  ok  files=${field(root.files)} symbols=${field(root.symbols)} refs=${field(root.references)} ms=${field(root.durationMs)} build=${str(root.buildFingerprint, '').slice(0, 12)}`,
+        `${s.label('root')} ${s.bold(str(root.rootId))}  ${s.ok('ok')}  ${s.label('files')}=${s.num(root.files)} ${s.label('symbols')}=${s.num(root.symbols)} ${s.label('refs')}=${s.num(root.references)} ${s.label('ms')}=${s.num(root.durationMs)} ${s.label('build')}=${s.fingerprint(str(root.buildFingerprint, '').slice(0, 12))}`,
       );
     } else {
       lines.push(
-        `root ${str(root.rootId)}  failed  code=${str(root.errorCode, 'E23')}  ${str(root.errorMessage)}`,
+        `${s.label('root')} ${s.bold(str(root.rootId))}  ${s.error('failed')}  ${s.label('code')}=${s.error(str(root.errorCode, 'E23'))}  ${s.dim(str(root.errorMessage))}`,
       );
     }
   }
   const failed = Array.isArray(data.failedRoots) ? data.failedRoots : [];
-  lines.push(`failedRoots ${failed.length === 0 ? '-' : failed.join(',')}`);
-  lines.push(`totalMs ${field(data.totalMs)}`);
+  lines.push(
+    `${s.label('failedRoots')} ${failed.length === 0 ? '-' : failed.map((entry) => s.error(String(entry))).join(',')}`,
+  );
+  lines.push(`${s.label('totalMs')} ${s.num(data.totalMs)}`);
   return lines;
 }
 
-function updateLines(data: Row): string[] {
+function updateLines(data: Row, s: Style = PLAIN): string[] {
   const lines: string[] = [];
   for (const root of rowsOf(data, 'roots')) {
     if (root.ok === true) {
       const changed = asRecord(root.changed);
+      const mode = str(root.mode, 'full');
       lines.push(
-        `root ${str(root.rootId)}  mode=${str(root.mode, 'full')}  files=${field(root.files)} symbols=${field(root.symbols)} refs=${field(root.references)} changed=${field(changed?.total ?? 0)} (+${field(changed?.added ?? 0)} ~${field(changed?.modified ?? 0)} -${field(changed?.deleted ?? 0)} >${field(changed?.renamed ?? 0)}) ms=${field(root.durationMs)} build=${str(root.buildFingerprint, '').slice(0, 12)}${root.skipped === true ? '  skipped' : ''}`,
+        `${s.label('root')} ${s.bold(str(root.rootId))}  ${s.label('mode')}=${s.status(mode)}  ${s.label('files')}=${s.num(root.files)} ${s.label('symbols')}=${s.num(root.symbols)} ${s.label('refs')}=${s.num(root.references)} ${s.label('changed')}=${s.num(changed?.total ?? 0)} (${s.ok(`+${field(changed?.added ?? 0)}`)} ${s.warn(`~${field(changed?.modified ?? 0)}`)} ${s.error(`-${field(changed?.deleted ?? 0)}`)} ${s.path(`>${field(changed?.renamed ?? 0)}`)}) ${s.label('ms')}=${s.num(root.durationMs)} ${s.label('build')}=${s.fingerprint(str(root.buildFingerprint, '').slice(0, 12))}${root.skipped === true ? `  ${s.warn('skipped')}` : ''}`,
       );
     } else {
       lines.push(
-        `root ${str(root.rootId)}  failed  code=${str(root.errorCode, 'E23')}  ${str(root.errorMessage)}`,
+        `${s.label('root')} ${s.bold(str(root.rootId))}  ${s.error('failed')}  ${s.label('code')}=${s.error(str(root.errorCode, 'E23'))}  ${s.dim(str(root.errorMessage))}`,
       );
     }
   }
   const failed = Array.isArray(data.failedRoots) ? data.failedRoots : [];
-  lines.push(`failedRoots ${failed.length === 0 ? '-' : failed.join(',')}`);
-  lines.push(`totalMs ${field(data.totalMs)}`);
+  lines.push(
+    `${s.label('failedRoots')} ${failed.length === 0 ? '-' : failed.map((entry) => s.error(String(entry))).join(',')}`,
+  );
+  lines.push(`${s.label('totalMs')} ${s.num(data.totalMs)}`);
   const resources = asRecord(data.resources);
   if (resources !== null) {
     lines.push(
-      `resources budgetMB=${field(resources.budgetMB)} concurrency=${field(resources.concurrency)} peakRssMB=${field(resources.peakRssMBGlobal)} availableMemMB=${field(resources.availableMemMB)} dynamicBudgetMB=${field(resources.dynamicBudgetMB)} configuredMaxMemoryMB=${field(resources.configuredMaxMemoryMB ?? 'auto')} degraded=${Array.isArray(resources.degradedStages) ? (resources.degradedStages.length === 0 ? '[]' : resources.degradedStages.join(',')) : '[]'}`,
+      `${s.label('resources')} ${s.label('budgetMB')}=${s.num(resources.budgetMB)} ${s.label('concurrency')}=${s.num(resources.concurrency)} ${s.label('peakRssMB')}=${s.num(resources.peakRssMBGlobal)} ${s.label('availableMemMB')}=${s.num(resources.availableMemMB)} ${s.label('dynamicBudgetMB')}=${s.num(resources.dynamicBudgetMB)} ${s.label('configuredMaxMemoryMB')}=${s.value(field(resources.configuredMaxMemoryMB ?? 'auto'))} ${s.label('degraded')}=${Array.isArray(resources.degradedStages) ? (resources.degradedStages.length === 0 ? '[]' : resources.degradedStages.map((entry) => s.warn(String(entry))).join(',')) : '[]'}`,
     );
   }
   const recovery = asRecord(data.recovery);
@@ -309,36 +360,35 @@ function updateLines(data: Row): string[] {
     const invalid = Array.isArray(recovery.invalid) ? recovery.invalid : [];
     if (repaired.length > 0 || invalid.length > 0) {
       lines.push(
-        `recovery repaired=${repaired.length === 0 ? '-' : repaired.join(',')} invalid=${invalid.length === 0 ? '-' : invalid.join(',')}`,
+        `${s.label('recovery')} ${s.label('repaired')}=${repaired.length === 0 ? '-' : repaired.map((entry) => s.ok(String(entry))).join(',')} ${s.label('invalid')}=${invalid.length === 0 ? '-' : invalid.map((entry) => s.error(String(entry))).join(',')}`,
       );
     }
   }
   return lines;
 }
 
-function depsLines(data: Row): string[] {
+function depsLines(data: Row, s: Style = PLAIN): string[] {
   const lines: string[] = [];
   for (const item of rowsOf(data)) {
     const relationClass = str(item.relationClass, 'certain');
-    const prefix =
-      relationClass === 'dynamic-unresolved' ? '!' : relationClass === 'heuristic' ? '?' : ' ';
+    const prefix = s.prefix(relationClass);
     const kind = str(item.kind, 'dependency');
     if (kind === 'module-edge') {
       lines.push(
-        `  module ${str(item.sourceFile)} -> ${str(item.targetFile)}  ${str(item.depType)}  edges=${field(item.edgeCount ?? 0)}  ${relationClass}  ${field(item.edgeCounts ?? {})}`,
+        `  ${s.label('module')} ${s.path(str(item.sourceFile))} ${s.dim('->')} ${s.path(str(item.targetFile))}  ${s.value(str(item.depType))}  ${s.label('edges')}=${s.num(item.edgeCount ?? 0)}  ${s.relation(relationClass)}  ${field(item.edgeCounts ?? {})}`,
       );
       continue;
     }
     if (kind === 'violation') {
       lines.push(
-        `${prefix} violation ${str(item.ruleId)}  ${str(item.sourceFile)}:${field(item.line)}:${field(item.col)}  ${str(item.sourceModule)} -> ${str(item.targetModule)}  ${str(item.depType)}`,
+        `${prefix} ${s.error('violation')} ${s.bold(str(item.ruleId))}  ${s.location(str(item.sourceFile), field(item.line), field(item.col))}  ${s.path(str(item.sourceModule))} ${s.dim('->')} ${s.path(str(item.targetModule))}  ${s.value(str(item.depType))}`,
       );
       continue;
     }
     if (kind === 'call') {
       const callee = str(item.calleeName) || str(item.calleeSymbolId) || '<unresolved>';
       lines.push(
-        `${prefix} call ${str(item.sourceFile)}:${field(item.line)}:${field(item.col)}  ${str(item.callerName) || '<top-level>'} -> ${callee}  ${relationClass}  ${str(item.confidence)}  ${str(item.unresolvedReason, '-')}`,
+        `${prefix} ${s.label('call')} ${s.location(str(item.sourceFile), field(item.line), field(item.col))}  ${s.bold(str(item.callerName) || '<top-level>')} ${s.dim('->')} ${s.bold(callee)}  ${s.relation(relationClass)}  ${s.confidence(str(item.confidence))}  ${s.dim(str(item.unresolvedReason, '-'))}`,
       );
       continue;
     }
@@ -346,14 +396,16 @@ function depsLines(data: Row): string[] {
       str(item.targetFile) ||
       `${str(item.specifier, '?')} (${str(item.unresolvedReason, 'unresolved')})`;
     lines.push(
-      `${prefix} ${str(item.sourceFile)}:${field(item.line)}:${field(item.col)}  ${str(item.depType)} -> ${target}  ${relationClass}  ${str(item.confidence)}  ${str(item.unresolvedReason, '-')}`,
+      `${prefix} ${s.location(str(item.sourceFile), field(item.line), field(item.col))}  ${s.value(str(item.depType))} ${s.dim('->')} ${s.path(target)}  ${s.relation(relationClass)}  ${s.confidence(str(item.confidence))}  ${s.dim(str(item.unresolvedReason, '-'))}`,
     );
   }
   const architecture = asRecord(data.architecture);
   if (architecture !== null) {
     const modules = Array.isArray(architecture.modules) ? architecture.modules.length : 0;
     const violations = Array.isArray(architecture.violations) ? architecture.violations.length : 0;
-    lines.push(`architecture modules=${modules} violations=${violations}`);
+    lines.push(
+      `${s.label('architecture')} ${s.label('modules')}=${s.num(modules)} ${s.label('violations')}=${s.num(violations)}`,
+    );
   }
   const blindSpots = Array.isArray(data.blindSpots) ? data.blindSpots : [];
   if (blindSpots.length > 0) {
@@ -361,29 +413,29 @@ function depsLines(data: Row): string[] {
       const record = asRecord(spot);
       if (record === null) continue;
       lines.push(
-        `blindSpot ${str(record.category)}/${str(record.missReason)} files=${field(record.affectedFiles)} symbols=${field(record.potentiallyAffectedSymbols)} hint=${str(record.manualCheckHint)}`,
+        `${s.warn('blindSpot')} ${s.value(str(record.category))}/${s.value(str(record.missReason))} ${s.label('files')}=${s.num(record.affectedFiles)} ${s.label('symbols')}=${s.num(record.potentiallyAffectedSymbols)} ${s.label('hint')}=${s.dim(str(record.manualCheckHint))}`,
       );
     }
   }
   return lines;
 }
 
-function impactLines(data: Row): string[] {
+function impactLines(data: Row, s: Style = PLAIN): string[] {
   const lines: string[] = [];
   const risk = asRecord(data.risk);
   const target = asRecord(data.target);
   lines.push(
-    `risk ${str(risk?.level, 'Low')}  target ${str(target?.kind, 'file')} ${str(target?.filePath, str(target?.name, '-'))}  fanout=${field(data.impactFanout)}`,
+    `${s.label('risk')} ${s.risk(str(risk?.level, 'Low'))}  ${s.label('target')} ${s.value(str(target?.kind, 'file'))} ${s.path(str(target?.filePath, str(target?.name, '-')))}  ${s.label('fanout')}=${s.num(data.impactFanout)}`,
   );
   for (const reason of Array.isArray(risk?.reasons) ? risk.reasons : []) {
     const record = asRecord(reason);
     if (record === null) continue;
-    lines.push(`  reason ${str(record.rule)}  ${str(record.detail)}`);
+    lines.push(`  ${s.label('reason')} ${s.bold(str(record.rule))}  ${s.dim(str(record.detail))}`);
   }
   const direct = asRecord(data.direct);
   const indirect = asRecord(data.indirect);
   lines.push(
-    `direct ${field(direct?.count)}  indirect ${field(indirect?.count)} depth=${field(indirect?.depth)}`,
+    `${s.label('direct')} ${s.num(direct?.count)}  ${s.label('indirect')} ${s.num(indirect?.count)} ${s.label('depth')}=${s.num(indirect?.depth)}`,
   );
   for (const [label, section] of [
     ['direct', direct],
@@ -394,23 +446,21 @@ function impactLines(data: Row): string[] {
       const item = asRecord(entry);
       if (item === null) continue;
       const relationClass = str(item.relationClass, 'certain');
-      const prefix =
-        relationClass === 'dynamic-unresolved' ? '!' : relationClass === 'heuristic' ? '?' : ' ';
       lines.push(
-        `${prefix} ${label} ${str(item.kind)} ${str(item.path)}:${field(item.line)}:${field(item.col)} ${str(item.name, str(item.symbolId, '-'))} ${str(item.reason)} ${relationClass} ${str(item.confidence)}`,
+        `${s.prefix(relationClass)} ${s.label(label)} ${s.kind(str(item.kind))} ${s.location(str(item.path), field(item.line), field(item.col))} ${s.bold(str(item.name, str(item.symbolId, '-')))} ${s.dim(str(item.reason))} ${s.relation(relationClass)} ${s.confidence(str(item.confidence))}`,
       );
     }
   }
   const surface = asRecord(data.surface);
   if (surface !== null) {
     lines.push(
-      `surface diffLevel=${str(surface.diffLevel)} basis=${str(surface.basis)} entries=${Array.isArray(surface.affected) ? surface.affected.length : 0}`,
+      `${s.label('surface')} ${s.label('diffLevel')}=${s.value(str(surface.diffLevel))} ${s.label('basis')}=${s.value(str(surface.basis))} ${s.label('entries')}=${s.num(Array.isArray(surface.affected) ? surface.affected.length : 0)}`,
     );
     for (const entry of Array.isArray(surface.affected) ? surface.affected.slice(0, 20) : []) {
       const item = asRecord(entry);
       if (item === null) continue;
       lines.push(
-        `  surface ${str(item.name)} evidence=${str(item.primaryEvidenceSource)} exportKind=${str(item.exportKind)}`,
+        `  ${s.label('surface')} ${s.bold(str(item.name))} ${s.label('evidence')}=${s.value(str(item.primaryEvidenceSource))} ${s.label('exportKind')}=${s.value(str(item.exportKind))}`,
       );
     }
   }
@@ -423,23 +473,27 @@ function impactLines(data: Row): string[] {
     for (const entry of items.slice(0, 20)) {
       const item = asRecord(entry);
       if (item === null) continue;
-      lines.push(`  ${label} ${str(item.name)} ${str(item.path)}:${field(item.line)}`);
+      lines.push(
+        `  ${s.label(label)} ${s.bold(str(item.name))} ${s.location(str(item.path), field(item.line), '0')}`,
+      );
     }
   }
   const tests = asRecord(data.tests);
   if (tests !== null) {
-    lines.push(`tests related=${Array.isArray(tests.related) ? tests.related.length : 0}`);
+    lines.push(
+      `${s.label('tests')} ${s.label('related')}=${s.num(Array.isArray(tests.related) ? tests.related.length : 0)}`,
+    );
     for (const entry of Array.isArray(tests.related) ? tests.related.slice(0, 20) : []) {
       const item = asRecord(entry);
       if (item === null) continue;
       lines.push(
-        `  test ${str(item.testFile)}:${field(item.line)} ${str(item.testType)} ${str(item.relationClass)}`,
+        `  ${s.label('test')} ${s.location(str(item.testFile), field(item.line), '0')} ${s.value(str(item.testType))} ${s.relation(str(item.relationClass))}`,
       );
     }
     for (const suggestion of Array.isArray(tests.suggestedCommands)
       ? tests.suggestedCommands
       : []) {
-      lines.push(`  verify ${String(suggestion)}`);
+      lines.push(`  ${s.label('verify')} ${s.value(String(suggestion))}`);
     }
   }
   const docs = asRecord(data.docs);
@@ -447,34 +501,38 @@ function impactLines(data: Row): string[] {
     for (const entry of Array.isArray(docs.related) ? docs.related.slice(0, 20) : []) {
       const item = asRecord(entry);
       if (item === null) continue;
-      lines.push(`  doc ${str(item.path)}:${field(item.line)} ${str(item.match)}`);
+      lines.push(
+        `  ${s.label('doc')} ${s.location(str(item.path), field(item.line), '0')} ${s.dim(str(item.match))}`,
+      );
     }
   }
   for (const entry of Array.isArray(data.styleDependents) ? data.styleDependents : []) {
     const item = asRecord(entry);
     if (item === null) continue;
     lines.push(
-      `  styleDependent ${str(item.sourceFile)}:${field(item.line)} ${str(item.depType)} ${str(item.confidence)}`,
+      `  ${s.label('styleDependent')} ${s.location(str(item.sourceFile), field(item.line), '0')} ${s.value(str(item.depType))} ${s.confidence(str(item.confidence))}`,
     );
   }
   for (const entry of Array.isArray(data.blindSpots) ? data.blindSpots : []) {
     const item = asRecord(entry);
     if (item === null) continue;
     lines.push(
-      `blindSpot ${str(item.category)}/${str(item.missReason)} files=${field(item.affectedFiles)} symbols=${field(item.potentiallyAffectedSymbols)}`,
+      `${s.warn('blindSpot')} ${s.value(str(item.category))}/${s.value(str(item.missReason))} ${s.label('files')}=${s.num(item.affectedFiles)} ${s.label('symbols')}=${s.num(item.potentiallyAffectedSymbols)}`,
     );
   }
   return lines;
 }
 
-function preflightLines(data: Row): string[] {
+function preflightLines(data: Row, s: Style = PLAIN): string[] {
   const lines: string[] = [];
   const risk = asRecord(data.risk);
-  lines.push(`risk ${str(risk?.level, 'Low')}  scope=${str(data.scope)}`);
+  lines.push(
+    `${s.label('risk')} ${s.risk(str(risk?.level, 'Low'))}  ${s.label('scope')}=${s.value(str(data.scope))}`,
+  );
   const similar = asRecord(data.similar);
   if (similar !== null) {
     lines.push(
-      `similar rules=${str(similar.rulesVersion)} candidates=${Array.isArray(similar.candidates) ? similar.candidates.length : 0} noSimilarFound=${field(similar.noSimilarFound)}`,
+      `${s.label('similar')} ${s.label('rules')}=${s.value(str(similar.rulesVersion))} ${s.label('candidates')}=${s.num(Array.isArray(similar.candidates) ? similar.candidates.length : 0)} ${s.label('noSimilarFound')}=${s.value(field(similar.noSimilarFound))}`,
     );
     for (const entry of Array.isArray(similar.candidates) ? similar.candidates.slice(0, 20) : []) {
       const item = asRecord(entry);
@@ -482,7 +540,7 @@ function preflightLines(data: Row): string[] {
       const candidate = asRecord(item.candidate);
       const location = asRecord(item.location);
       lines.push(
-        `? ${field(item.score)} ${str(candidate?.name)} ${str(location?.path)}:${field(location?.line)} suggestion=${str(item.suggestion)} basis=${Array.isArray(item.matchBasis) ? item.matchBasis.join(',') : ''}`,
+        `${s.warn('?')} ${s.num(item.score)} ${s.bold(str(candidate?.name))} ${s.location(str(location?.path), field(location?.line), field(location?.col))} ${s.label('suggestion')}=${s.value(str(item.suggestion))} ${s.label('basis')}=${s.evidence(Array.isArray(item.matchBasis) ? item.matchBasis.join(',') : '')}`,
       );
     }
   }
@@ -490,71 +548,73 @@ function preflightLines(data: Row): string[] {
     const item = asRecord(entry);
     if (item === null) continue;
     lines.push(
-      `existingApi ${str(item.name)} evidence=${str(item.primaryEvidenceSource)} exportKind=${str(item.exportKind)}`,
+      `${s.label('existingApi')} ${s.bold(str(item.name))} ${s.label('evidence')}=${s.value(str(item.primaryEvidenceSource))} ${s.label('exportKind')}=${s.value(str(item.exportKind))}`,
     );
   }
   for (const entry of Array.isArray(data.sources) ? data.sources : []) {
     const item = asRecord(entry);
     if (item === null) continue;
     lines.push(
-      `source ${str(item.path)}:${field(item.line)}:${field(item.col)} ${str(item.kind)} ${str(item.nameChain)}`,
+      `${s.label('source')} ${s.location(str(item.path), field(item.line), field(item.col))} ${s.kind(str(item.kind))} ${s.bold(str(item.nameChain))}`,
     );
   }
   const deps = asRecord(data.dependencies);
-  lines.push(`dependencies direct=${field(deps?.direct)} indirect=${field(deps?.indirect)}`);
+  lines.push(
+    `${s.label('dependencies')} ${s.label('direct')}=${s.num(deps?.direct)} ${s.label('indirect')}=${s.num(deps?.indirect)}`,
+  );
   for (const entry of Array.isArray(data.blindSpots) ? data.blindSpots : []) {
     const item = asRecord(entry);
     if (item === null) continue;
     lines.push(
-      `blindSpot ${str(item.category)}/${str(item.missReason)} files=${field(item.affectedFiles)}`,
+      `${s.warn('blindSpot')} ${s.value(str(item.category))}/${s.value(str(item.missReason))} ${s.label('files')}=${s.num(item.affectedFiles)}`,
     );
   }
   return lines;
 }
 
-function postflightLines(data: Row): string[] {
+function postflightLines(data: Row, s: Style = PLAIN): string[] {
   const lines: string[] = [];
   lines.push(
-    `base ${str(data.base)} staleness=${str(data.staleness)} confidence=${str(data.confidence)} scope=${str(data.scope)}`,
+    `${s.label('base')} ${s.path(str(data.base))} ${s.label('staleness')}=${s.status(str(data.staleness))} ${s.label('confidence')}=${s.confidence(str(data.confidence))} ${s.label('scope')}=${s.value(str(data.scope))}`,
   );
   const changed = asRecord(data.changed);
   const files = Array.isArray(changed?.files) ? changed.files : [];
   const symbols = Array.isArray(changed?.symbols) ? changed.symbols : [];
   lines.push(
-    `changed files=${files.length} symbols=${symbols.length} unidentified=${Array.isArray(changed?.unidentified) ? changed.unidentified.length : 0}`,
+    `${s.label('changed')} ${s.label('files')}=${s.num(files.length)} ${s.label('symbols')}=${s.num(symbols.length)} ${s.label('unidentified')}=${s.num(Array.isArray(changed?.unidentified) ? changed.unidentified.length : 0)}`,
   );
   for (const entry of files.slice(0, 50)) {
     const item = asRecord(entry);
     if (item === null) continue;
     lines.push(
-      `${str(item.status)} ${str(item.path)} symbols=${field(item.symbols)} lines=${field(item.lines)}`,
+      `${s.status(str(item.status))} ${s.path(str(item.path))} ${s.label('symbols')}=${s.num(item.symbols)} ${s.label('lines')}=${s.num(item.lines)}`,
     );
   }
   for (const entry of symbols.slice(0, 100)) {
     const item = asRecord(entry);
     if (item === null) continue;
     lines.push(
-      `${str(item.change)} ${str(item.kind)} ${str(item.path)}:${field(item.line)} ${str(item.nameChain ?? item.name)} ${str(item.symbolId, '-')}`,
+      `${s.value(str(item.change))} ${s.kind(str(item.kind))} ${s.location(str(item.path), field(item.line), '0')} ${s.bold(str(item.nameChain ?? item.name))} ${s.symbol(str(item.symbolId, '-'))}`,
     );
   }
   for (const entry of Array.isArray(data.findings) ? data.findings : []) {
     const item = asRecord(entry);
     if (item === null) continue;
     lines.push(
-      `${str(item.severity)} ${str(item.code)} ${str(item.origin)} ${str(item.file)}:${field(item.line)} ${str(item.suggestion)}`,
+      `${s.severity(str(item.severity))} ${s.bold(str(item.code))} ${s.value(str(item.origin))} ${s.location(str(item.file), field(item.line), '0')} ${s.dim(str(item.suggestion))}`,
     );
   }
   const surface = asRecord(data.surfaceDiff);
   if (surface !== null) {
     lines.push(
-      `surface breaking=${Array.isArray(surface.breaking) ? surface.breaking.length : 0} additive=${Array.isArray(surface.additive) ? surface.additive.length : 0} ambiguous=${Array.isArray(surface.ambiguous) ? surface.ambiguous.length : 0} internal=${Array.isArray(surface.internal) ? surface.internal.length : 0}`,
+      `${s.label('surface')} ${s.label('breaking')}=${s.num(Array.isArray(surface.breaking) ? surface.breaking.length : 0)} ${s.label('additive')}=${s.num(Array.isArray(surface.additive) ? surface.additive.length : 0)} ${s.label('ambiguous')}=${s.num(Array.isArray(surface.ambiguous) ? surface.ambiguous.length : 0)} ${s.label('internal')}=${s.num(Array.isArray(surface.internal) ? surface.internal.length : 0)}`,
     );
   }
   for (const entry of Array.isArray(data.dependencyChanges) ? data.dependencyChanges : []) {
     const item = asRecord(entry);
     if (item === null) continue;
     lines.push(
-      `deps ${str(item.file)} +${Array.isArray(item.added) ? item.added.join(',') : ''} -${Array.isArray(item.removed) ? item.removed.join(',') : ''}`,
+      `${s.label('deps')} ${s.path(str(item.file))} ${s.ok(`+${Array.isArray(item.added) ? item.added.join(',') : ''}`)} ${s.error(`-${Array.isArray(item.removed) ? item.removed.join(',') : ''}`)}`,
     );
   }
   const verification = asRecord(data.verification);
@@ -563,41 +623,44 @@ function postflightLines(data: Row): string[] {
       const item = asRecord(entry);
       if (item === null) continue;
       lines.push(
-        `verify ${str(item.id)} ${str(item.status)} exit=${field(item.exitCode)} ${field(item.durationMs)}ms ${str(item.cmd)} ${Array.isArray(item.args) ? item.args.join(' ') : ''}`,
+        `${s.label('verify')} ${s.bold(str(item.id))} ${s.status(str(item.status))} ${s.label('exit')}=${s.num(item.exitCode)} ${s.num(item.durationMs)}ms ${s.value(str(item.cmd))} ${s.dim(Array.isArray(item.args) ? item.args.join(' ') : '')}`,
       );
     }
     for (const entry of Array.isArray(verification.skipped) ? verification.skipped : []) {
       const item = asRecord(entry);
       if (item === null) continue;
-      lines.push(`verify ${str(item.id)} skipped ${str(item.reason)}`);
+      lines.push(
+        `${s.label('verify')} ${s.bold(str(item.id))} ${s.warn('skipped')} ${s.dim(str(item.reason))}`,
+      );
     }
   }
   const exit = asRecord(data.exit);
+  const exitCode = num(exit?.code);
   lines.push(
-    `exit code=${field(exit?.code)} blocking=${field(exit?.blocking)} warnings=${field(exit?.warnings)} failOn=${str(exit?.failOn)}`,
+    `${s.label('exit')} ${s.label('code')}=${exitCode !== null && exitCode !== 0 ? s.error(String(exitCode)) : s.ok(String(exitCode ?? 0))} ${s.label('blocking')}=${s.num(exit?.blocking)} ${s.label('warnings')}=${s.num(exit?.warnings)} ${s.label('failOn')}=${s.value(str(exit?.failOn))}`,
   );
   return lines;
 }
 
-function verifyLines(data: Row): string[] {
+function verifyLines(data: Row, s: Style = PLAIN): string[] {
   return (Array.isArray(data.commands) ? data.commands : []).map((entry) => {
     const item = asRecord(entry) ?? {};
-    return `${str(item.status)} ${str(item.id)} exit=${field(item.exitCode)} ${field(item.durationMs)}ms ${str(item.cmd)} ${Array.isArray(item.args) ? item.args.join(' ') : ''} cwd=${str(item.cwd)} timeout=${field(item.timeoutMs)}ms auth=${str(item.authorization)}`;
+    return `${s.status(str(item.status))} ${s.bold(str(item.id))} ${s.label('exit')}=${s.num(item.exitCode)} ${s.num(item.durationMs)}ms ${s.value(str(item.cmd))} ${s.dim(Array.isArray(item.args) ? item.args.join(' ') : '')} ${s.label('cwd')}=${s.path(str(item.cwd))} ${s.label('timeout')}=${s.num(item.timeoutMs)}ms ${s.label('auth')}=${s.value(str(item.authorization))}`;
   });
 }
 
-function similarLines(data: Row): string[] {
+function similarLines(data: Row, s: Style = PLAIN): string[] {
   const lines: string[] = [];
   const target = asRecord(data.target);
   if (target === null) {
-    lines.push('target -');
+    lines.push(`${s.label('target')} -`);
   } else {
     lines.push(
-      `target ${str(target.path)}:${field(target.line)}:${field(target.col)}  ${str(target.kind)}  ${str(target.symbolId)}  ${str(target.nameChain)}  module=${str(target.module, '-')}`,
+      `${s.label('target')} ${s.location(str(target.path), field(target.line), field(target.col))}  ${s.kind(str(target.kind))}  ${s.symbol(str(target.symbolId))}  ${s.bold(str(target.nameChain))} ${s.label('module')}=${s.value(str(target.module, '-'))}`,
     );
   }
   lines.push(
-    `rules ${str(data.rulesVersion)}  isHeuristic=${field(data.isHeuristic)}  noSimilarFound=${field(data.noSimilarFound)}  scope=${str(data.scope)}  roots=${Array.isArray(data.roots) ? data.roots.join(',') : ''}`,
+    `${s.label('rules')} ${s.value(str(data.rulesVersion))}  ${s.label('isHeuristic')}=${s.value(field(data.isHeuristic))}  ${s.label('noSimilarFound')}=${s.value(field(data.noSimilarFound))}  ${s.label('scope')}=${s.value(str(data.scope))}  ${s.label('roots')}=${s.value(Array.isArray(data.roots) ? data.roots.join(',') : '')}`,
   );
   const candidates = Array.isArray(data.candidates) ? data.candidates : [];
   for (const entry of candidates) {
@@ -607,79 +670,79 @@ function similarLines(data: Row): string[] {
     const location = asRecord(candidate.location) ?? {};
     const breakdown = asRecord(candidate.scoreBreakdown) ?? {};
     lines.push(
-      `? ${str(location.path)}:${field(location.line)}:${field(location.col)}  ${str(symbol.kind)}  ${str(symbol.symbolId)}  ${str(symbol.name)}  score=${field(candidate.score)}  ${str(candidate.suggestion)}  basis=${Array.isArray(candidate.matchBasis) ? candidate.matchBasis.join(',') : ''}`,
+      `${s.warn('?')} ${s.location(str(location.path), field(location.line), field(location.col))}  ${s.kind(str(symbol.kind))}  ${s.symbol(str(symbol.symbolId))}  ${s.bold(str(symbol.name))}  ${s.label('score')}=${s.num(candidate.score)}  ${s.value(str(candidate.suggestion))}  ${s.label('basis')}=${s.evidence(Array.isArray(candidate.matchBasis) ? candidate.matchBasis.join(',') : '')}`,
     );
     lines.push(
-      `  breakdown name=${field(breakdown.nameScore)} paramCount=${field(breakdown.paramCountScore)} paramTypes=${field(breakdown.paramTypeScore)} return=${field(breakdown.returnTypeScore)} module=${field(breakdown.moduleScore)} surface=${field(breakdown.surfaceScore)} structure=${field(breakdown.structuralScore)}`,
+      `  ${s.label('breakdown')} ${s.label('name')}=${s.num(breakdown.nameScore)} ${s.label('paramCount')}=${s.num(breakdown.paramCountScore)} ${s.label('paramTypes')}=${s.num(breakdown.paramTypeScore)} ${s.label('return')}=${s.num(breakdown.returnTypeScore)} ${s.label('module')}=${s.num(breakdown.moduleScore)} ${s.label('surface')}=${s.num(breakdown.surfaceScore)} ${s.label('structure')}=${s.num(breakdown.structuralScore)}`,
     );
   }
   if (data.noSimilarFound === true) {
     lines.push(
-      `no-similar-found scope=${str(data.scope)} roots=${Array.isArray(data.roots) ? data.roots.join(',') : ''} rules=${str(data.rulesVersion)}`,
+      `${s.warn('no-similar-found')} ${s.label('scope')}=${s.value(str(data.scope))} ${s.label('roots')}=${s.value(Array.isArray(data.roots) ? data.roots.join(',') : '')} ${s.label('rules')}=${s.value(str(data.rulesVersion))}`,
     );
   }
   return lines;
 }
 
-function duplicatesLines(data: Row): string[] {
+function duplicatesLines(data: Row, s: Style = PLAIN): string[] {
   const lines: string[] = [];
   lines.push(
-    `disclaimer ${str(data.disclaimer, 'similar is not equivalent; manual confirmation required')}`,
+    `${s.label('disclaimer')} ${s.dim(str(data.disclaimer, 'similar is not equivalent; manual confirmation required'))}`,
   );
   lines.push(
-    `rules ${str(data.rulesVersion)}  threshold=${field(data.threshold)}  scope=${str(data.scope)}  relationClass=${str(data.relationClass, 'heuristic')}  groups=${field(asRecord(data.counts)?.groups ?? 0)}`,
+    `${s.label('rules')} ${s.value(str(data.rulesVersion))}  ${s.label('threshold')}=${s.num(data.threshold)}  ${s.label('scope')}=${s.value(str(data.scope))}  ${s.label('relationClass')}=${s.relation(str(data.relationClass, 'heuristic'))}  ${s.label('groups')}=${s.num(asRecord(data.counts)?.groups ?? 0)}`,
   );
   const groups = Array.isArray(data.groups) ? data.groups : [];
   for (const entry of groups) {
     const group = asRecord(entry);
     if (group === null) continue;
     lines.push(
-      `group ${str(group.id)}  maxScore=${field(group.maxScore)}  members=${field(group.memberCount)}  relationClass=${str(group.relationClass, 'heuristic')}`,
+      `${s.warn('group')} ${s.bold(str(group.id))}  ${s.label('maxScore')}=${s.num(group.maxScore)}  ${s.label('members')}=${s.num(group.memberCount)}  ${s.label('relationClass')}=${s.relation(str(group.relationClass, 'heuristic'))}`,
     );
     for (const memberEntry of Array.isArray(group.members) ? group.members : []) {
       const member = asRecord(memberEntry);
       if (member === null) continue;
       lines.push(
-        `  member ${str(member.path)}:${field(member.line)}:${field(member.col)}  ${str(member.kind)}  ${str(member.symbolId)}  ${str(member.nameChain)}  lines=${field(member.implementationLines)}  module=${str(member.module, '-')}`,
+        `  ${s.label('member')} ${s.location(str(member.path), field(member.line), field(member.col))}  ${s.kind(str(member.kind))}  ${s.symbol(str(member.symbolId))}  ${s.bold(str(member.nameChain))}  ${s.label('lines')}=${s.num(member.implementationLines)}  ${s.label('module')}=${s.value(str(member.module, '-'))}`,
       );
     }
     for (const diffEntry of Array.isArray(group.differences) ? group.differences : []) {
       const diff = asRecord(diffEntry);
       if (diff === null) continue;
       lines.push(
-        `  diff ${str(diff.symbolId)}  paramCountDelta=${field(diff.paramCountDelta)}  paramTypes=${field(diff.paramTypeMatches)}/${field(diff.paramTypeCompared)}  returnTypeMatch=${field(diff.returnTypeMatch)}  lines=${field(diff.implementationLines)}  lineDelta=${field(diff.implementationLineDelta)}`,
+        `  ${s.label('diff')} ${s.symbol(str(diff.symbolId))}  ${s.label('paramCountDelta')}=${s.num(diff.paramCountDelta)}  ${s.label('paramTypes')}=${s.num(diff.paramTypeMatches)}/${s.num(diff.paramTypeCompared)}  ${s.label('returnTypeMatch')}=${s.value(field(diff.returnTypeMatch))}  ${s.label('lines')}=${s.num(diff.implementationLines)}  ${s.label('lineDelta')}=${s.num(diff.implementationLineDelta)}`,
       );
     }
   }
   if (data.truncated === true) {
     lines.push(
-      `truncated ${Array.isArray(data.truncationReasons) ? data.truncationReasons.join('; ') : ''}`,
+      `${s.warn('truncated')} ${s.dim(Array.isArray(data.truncationReasons) ? data.truncationReasons.join('; ') : '')}`,
     );
   }
   return lines;
 }
 
-function contextLines(data: Row): string[] {
+function contextLines(data: Row, s: Style = PLAIN): string[] {
   const lines: string[] = [];
   const target = asRecord(data.target);
   lines.push(
-    `context task=${str(data.task, '-')}  target=${target === null ? '-' : `${str(target.filePath, str(target.name, '-'))}:${field(target.line)}`}  staleness=${str(data.staleness, '-')}`,
+    `${s.label('context')} ${s.label('task')}=${s.value(str(data.task, '-'))}  ${s.label('target')}=${target === null ? '-' : `${s.path(str(target.filePath, str(target.name, '-')))}${s.dim(':')}${s.num(target.line)}`}  ${s.label('staleness')}=${s.status(str(data.staleness, '-'))}`,
   );
   const layers = asRecord(data.layers);
   if (layers !== null) {
     for (const layer of ['summary', 'relations', 'source'] as const) {
       const items = Array.isArray(layers[layer]) ? (layers[layer] as unknown[]) : [];
       if (items.length === 0) continue;
-      lines.push(`layer ${layer} items=${items.length}`);
+      lines.push(`${s.label('layer')} ${s.bold(layer)} ${s.label('items')}=${s.num(items.length)}`);
       for (const entry of items) {
         const item = asRecord(entry);
         if (item === null) continue;
         lines.push(
-          `  ${str(item.kind)} ${str(item.path)}:${field(item.line)}  ${str(item.symbolId, '-')}  ${str(item.name, '-')}  ${str(item.reason)}  ${str(item.relationClass)}  ${str(item.confidence)}`,
+          `  ${s.value(str(item.kind))} ${s.location(str(item.path), field(item.line), '0')}  ${s.symbol(str(item.symbolId, '-'))}  ${s.bold(str(item.name, '-'))}  ${s.dim(str(item.reason))}  ${s.relation(str(item.relationClass))}  ${s.confidence(str(item.confidence))}`,
         );
         if (typeof item.excerpt === 'string') {
           for (const excerptLine of item.excerpt.split('\n')) {
-            lines.push(`    | ${excerptLine}`);
+            lines.push(`    ${s.dim('|')} ${s.dim(excerptLine)}`);
           }
         }
       }
@@ -690,52 +753,52 @@ function contextLines(data: Row): string[] {
     const spot = asRecord(spotEntry);
     if (spot === null) continue;
     lines.push(
-      `blindSpot ${str(spot.category)}/${str(spot.missReason)} files=${field(spot.affectedFiles)} hint=${str(spot.manualCheckHint)}`,
+      `${s.warn('blindSpot')} ${s.value(str(spot.category))}/${s.value(str(spot.missReason))} ${s.label('files')}=${s.num(spot.affectedFiles)} ${s.label('hint')}=${s.dim(str(spot.manualCheckHint))}`,
     );
   }
   if (data.nextCursor !== null && data.nextCursor !== undefined) {
-    lines.push(`nextCursor ${String(data.nextCursor)}`);
+    lines.push(`${s.label('nextCursor')} ${s.value(String(data.nextCursor))}`);
   }
   return lines;
 }
 
-function entriesFor(command: string, data: Row): string[] {
+function entriesFor(command: string, data: Row, s: Style = PLAIN): string[] {
   switch (command) {
     case 'references':
-      return referenceLines(data);
+      return referenceLines(data, s);
     case 'deps':
-      return depsLines(data);
+      return depsLines(data, s);
     case 'impact':
-      return impactLines(data);
+      return impactLines(data, s);
     case 'preflight':
-      return preflightLines(data);
+      return preflightLines(data, s);
     case 'postflight':
-      return postflightLines(data);
+      return postflightLines(data, s);
     case 'verify':
-      return verifyLines(data);
+      return verifyLines(data, s);
     case 'similar':
-      return similarLines(data);
+      return similarLines(data, s);
     case 'audit-duplicates':
-      return duplicatesLines(data);
+      return duplicatesLines(data, s);
     case 'context':
-      return contextLines(data);
+      return contextLines(data, s);
     case 'symbol':
     case 'search':
-      return symbolLines(data);
+      return symbolLines(data, s);
     case 'status':
-      return statusLines(data);
+      return statusLines(data, s);
     case 'doctor':
-      return doctorLines(data);
+      return doctorLines(data, s);
     case 'init':
-      return initLines(data);
+      return initLines(data, s);
     case 'build':
-      return buildLines(data);
+      return buildLines(data, s);
     case 'update':
-      return updateLines(data);
+      return updateLines(data, s);
     case 'api-snapshot':
-      return apiSnapshotLines(data);
+      return apiSnapshotLines(data, s);
     case 'api-diff':
-      return apiDiffLines(data);
+      return apiDiffLines(data, s);
     default:
       return [];
   }
@@ -759,15 +822,20 @@ export function renderLines(input: RenderInput): string {
             counts: record.counts,
             coverage: record.coverage,
             items: record.items,
+            files: [],
           };
           return entriesFor(input.command, groupData).map((line) => `[${rootId}] ${line}`);
         })
       : entriesFor(input.command, input.data);
+  const files =
+    groups.length > 1
+      ? rowsOf(input.data, 'files').map((item) => `[${str(item.rootId)}] ${fileLine(item, PLAIN)}`)
+      : fileLines(input.data, PLAIN);
   const summary = footer(input.data);
   const notes = Array.isArray(input.data.notes)
     ? input.data.notes.map((entry) => `note ${String(entry)}`)
     : [];
-  return [...entries, ...notes, ...(summary === '' ? [] : [summary])].join('\n');
+  return [...entries, ...files, ...notes, ...(summary === '' ? [] : [summary])].join('\n');
 }
 
 function markdownTable(headers: string[], rows: string[][]): string {
@@ -794,11 +862,30 @@ export function renderMarkdown(input: RenderInput): string {
         coverage: record.coverage,
         items: record.items,
         byRoot: undefined,
+        files: [],
         notes: record.notes,
       };
       const rendered = renderMarkdown({ command, data: groupData }).split('\n');
       const body = rendered.slice(1).join('\n').replace(/^\n+/, '');
       sections.push(`## Root ${str(record.rootId)} (${str(record.staleness)})`, '', body, '');
+    }
+    const files = rowsOf(data, 'files');
+    if (files.length > 0) {
+      sections.push(
+        '## Files',
+        '',
+        markdownTable(
+          ['Root', 'Path', 'Language', 'Match', 'Score'],
+          files.map((item) => [
+            str(item.rootId),
+            str(item.path),
+            str(item.language),
+            str(item.match),
+            field(item.score),
+          ]),
+        ),
+        '',
+      );
     }
     const notes = Array.isArray(data.notes) ? data.notes.map((entry) => String(entry)) : [];
     if (notes.length > 0) sections.push('## Notes', '', ...notes.map((entry) => `- ${entry}`), '');
@@ -839,6 +926,23 @@ export function renderMarkdown(input: RenderInput): string {
         '## Symbols',
         '',
         markdownTable(['Location', 'Kind', 'SymbolId', 'Name', 'Identity'], rows),
+        '',
+      );
+    }
+    const files = rowsOf(data, 'files');
+    if (files.length > 0) {
+      lines.push(
+        '## Files',
+        '',
+        markdownTable(
+          ['Path', 'Language', 'Match', 'Score'],
+          files.map((item) => [
+            str(item.path),
+            str(item.language),
+            str(item.match),
+            field(item.score),
+          ]),
+        ),
         '',
       );
     }
@@ -1057,8 +1161,10 @@ function conclusion(command: string, data: Row): string {
       return `Dependencies (${str(data.type, 'file')}): ${field(asRecord(data.counts)?.total ?? 0)} relations, ${field(asRecord(data.counts)?.certain ?? 0)} certain, ${field(asRecord(data.counts)?.heuristic ?? 0)} heuristic, ${field(asRecord(data.counts)?.dynamicUnresolved ?? 0)} unresolved`;
     case 'symbol':
       return `Symbol: ${str(rowsOf(data)[0]?.nameChain)}`;
-    case 'search':
-      return `Search: ${field(asRecord(data.counts)?.total ?? 0)} matches`;
+    case 'search': {
+      const counts = asRecord(data.counts);
+      return `Search: ${field(counts?.symbols ?? counts?.total ?? 0)} symbol(s), ${field(counts?.files ?? 0)} file(s)`;
+    }
     case 'doctor':
       return `Doctor: ${field(asRecord(data.summary)?.pass ?? 0)} pass, ${field(asRecord(data.summary)?.warn ?? 0)} warn, ${field(asRecord(data.summary)?.fail ?? 0)} fail`;
     case 'build':
@@ -1092,58 +1198,68 @@ function conclusion(command: string, data: Row): string {
 
 export function renderPretty(input: RenderInput, options: RenderOptions): string {
   const { command, data } = input;
-  const colorize = (text: string, format: 'bold' | 'green' | 'yellow' | 'red' | 'dim'): string =>
-    options.color ? styleText(format, text) : text;
+  const s = createStyle(options.color);
   const lines: string[] = [];
-  lines.push(colorize(conclusion(command, data), 'bold'));
+  lines.push(s.bold(conclusion(command, data)));
   const groups = Array.isArray(data.byRoot) ? data.byRoot : [];
   if (groups.length > 1) {
     for (const group of groups) {
       const record = asRecord(group) ?? {};
       lines.push('');
-      lines.push(colorize(`root ${str(record.rootId)} (${str(record.staleness)})`, 'bold'));
+      lines.push(
+        `${s.label('root')} ${s.bold(str(record.rootId))} ${s.dim(`(${str(record.staleness)})`)}`,
+      );
       const groupData = {
         ...data,
         ...record,
         counts: record.counts,
         coverage: record.coverage,
         items: record.items,
+        files: [],
       };
-      lines.push(...entriesFor(command, groupData));
+      lines.push(...entriesFor(command, groupData, s));
     }
   } else {
-    const entries = entriesFor(command, data);
+    const entries = entriesFor(command, data, s);
     if (entries.length > 0) {
       lines.push('');
       lines.push(...entries);
     }
   }
-  const summary = footer(data);
+  const files = fileLines(data, s);
+  if (files.length > 0) {
+    lines.push('');
+    lines.push(s.label(`Files (${files.length})`));
+    lines.push(...files);
+  }
+  const summary = footer(data, s);
   if (summary !== '') {
     lines.push('');
-    lines.push(colorize('Coverage & completeness', 'dim'));
+    lines.push(s.label('Coverage & completeness'));
     lines.push(summary);
   }
   const notes = Array.isArray(data.notes) ? data.notes.map((entry) => String(entry)) : [];
   const guidance = Array.isArray(data.guidance) ? data.guidance.map((entry) => String(entry)) : [];
   if (notes.length > 0 || guidance.length > 0) {
     lines.push('');
-    lines.push(colorize('Next steps', 'dim'));
-    for (const note of notes) lines.push(`  ${note}`);
-    for (const step of guidance) lines.push(`  ${step}`);
+    lines.push(s.label('Next steps'));
+    for (const note of notes) lines.push(`  ${s.warn('note')} ${s.dim(note)}`);
+    for (const step of guidance) lines.push(`  ${s.ok('next')} ${s.value(step)}`);
   }
   if (options.explain && rowsOf(data).length > 0) {
     lines.push('');
-    lines.push(colorize('Evidence', 'dim'));
+    lines.push(s.label('Evidence'));
     for (const item of rowsOf(data)) {
       if (command === 'deps') {
         lines.push(
-          `  ${str(item.sourceFile)}:${field(item.line)}:${field(item.col)} ${str(item.depType)} ${field(item.evidence)}`,
+          `  ${s.location(str(item.sourceFile), field(item.line), field(item.col))} ${s.value(str(item.depType))} ${s.evidence(field(item.evidence))}`,
         );
         continue;
       }
       if (typeof item.identityEvidence === 'object' && item.identityEvidence !== null) {
-        lines.push(`  ${str(item.nameChain, str(item.symbolId))}: ${field(item.identityEvidence)}`);
+        lines.push(
+          `  ${s.bold(str(item.nameChain, str(item.symbolId)))}: ${s.evidence(field(item.identityEvidence))}`,
+        );
       }
     }
   }
@@ -1186,7 +1302,13 @@ function errorFile(error: NexusError): string | null {
   return relative.replaceAll('\\', '/');
 }
 
-export function renderError(error: NexusError, format: OutputFormat, exitCode: number): string {
+export function renderError(
+  error: NexusError,
+  format: OutputFormat,
+  exitCode: number,
+  color = false,
+): string {
+  const s = createStyle(color);
   if (format === 'json') {
     return JSON.stringify(
       {
@@ -1209,10 +1331,16 @@ export function renderError(error: NexusError, format: OutputFormat, exitCode: n
   const hasConfig = fs.existsSync(path.join(process.cwd(), '.nexus', 'nexus.config.json'));
   const hasGit = fs.existsSync(path.join(process.cwd(), '.git'));
   const lines = [
-    `${error.message} — ${error.reason} (${error.code})`,
-    error.suggestion === '' ? relativeProjectHint() : `Run: ${error.suggestion}`,
-    `Check: node ${process.versions.node} (requires >=22.16.0); tsconfig ${hasTsconfig ? 'present' : 'missing'}; configuration ${hasConfig ? 'present' : 'missing'}; git ${hasGit ? 'present' : 'missing-or-worktree'}.`,
-    'If the command name collides with another package, use the backup command: anex. An unapproved TypeScript config is never executed.',
+    `${s.error(error.message)} ${s.dim('—')} ${s.warn(error.reason)} ${s.label(`(${error.code})`)}`,
+    error.suggestion === ''
+      ? s.dim(relativeProjectHint())
+      : `${s.label('Run:')} ${s.value(error.suggestion)}`,
+    s.dim(
+      `Check: node ${process.versions.node} (requires >=22.16.0); tsconfig ${hasTsconfig ? 'present' : 'missing'}; configuration ${hasConfig ? 'present' : 'missing'}; git ${hasGit ? 'present' : 'missing-or-worktree'}.`,
+    ),
+    s.dim(
+      'If the command name collides with another package, use the backup command: anex. An unapproved TypeScript config is never executed.',
+    ),
   ];
   return lines.join('\n');
 }

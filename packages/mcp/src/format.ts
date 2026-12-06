@@ -54,7 +54,16 @@ function itemsOf(data: Row, key = 'items'): Row[] {
 
 function countsLine(data: Row): string {
   const counts = record(data.counts) ?? {};
-  const parts = ['total', 'returned', 'certain', 'heuristic', 'dynamicUnresolved', 'partial']
+  const parts = [
+    'total',
+    'returned',
+    'certain',
+    'heuristic',
+    'dynamicUnresolved',
+    'partial',
+    'symbols',
+    'files',
+  ]
     .filter((key) => typeof counts[key] === 'number')
     .map((key) => `${key}=${String(counts[key])}`);
   return parts.length === 0 ? '' : `counts ${parts.join(' ')}`;
@@ -140,6 +149,13 @@ function symbolLines(data: Row): string[] {
     );
   }
   return lines;
+}
+
+function fileLines(data: Row): string[] {
+  return itemsOf(data, 'files').map(
+    (item) =>
+      `file ${text(item.path)}  ${text(item.language)}  ${text(item.match)}  score=${text(item.score)}`,
+  );
 }
 
 function referenceLines(data: Row): string[] {
@@ -288,6 +304,7 @@ export function renderCompact(tool: string, data: Row): string {
       break;
     case 'search':
       lines.push(...symbolLines(data));
+      lines.push(...fileLines(data));
       break;
     case 'deps':
       lines.push(...depsLines(data));

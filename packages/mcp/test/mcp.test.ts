@@ -134,6 +134,14 @@ describe('MCP query tools reuse core query logic', () => {
     expect(search.isError).toBeUndefined();
     expect((search.structuredContent?.items as unknown[]).length).toBeGreaterThan(0);
 
+    const fuzzy = await call(harness, 'search', { term: '*.ts', format: 'json' });
+    expect(fuzzy.isError).toBeUndefined();
+    const fuzzyFiles = fuzzy.structuredContent?.files as Array<{ path: string }>;
+    expect(Array.isArray(fuzzyFiles)).toBe(true);
+    expect(fuzzyFiles.length).toBeGreaterThan(0);
+    expect(fuzzyFiles.every((file) => file.path.endsWith('.ts'))).toBe(true);
+    expect((fuzzy.structuredContent?.query as { mode?: string }).mode).toBe('glob');
+
     const symbol = await call(harness, 'symbol', { identifier: 'add' });
     expect(symbol.isError).toBeUndefined();
     expect((symbol.structuredContent?.symbol as { name?: string }).name).toBe('add');

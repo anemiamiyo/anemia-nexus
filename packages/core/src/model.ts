@@ -291,6 +291,9 @@ export interface Counts {
   heuristic: number;
   dynamicUnresolved: number;
   partial: number;
+  /** Fuzzy search: symbol matches (same as total for search) and file matches. */
+  symbols?: number;
+  files?: number;
 }
 
 export interface RootGroup<T> {

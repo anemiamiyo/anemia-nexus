@@ -80,7 +80,7 @@ v1.24 对本章做了结构性重排（P2-01/P2-02），并修复 v1.23 中参�
 | `references` | `--no-template`、`--depth <n>`、`--include-heuristic` |
 | `deps` | `--reverse`、`--type <style\|module\|file>` |
 | `impact` | `--symbol <name>`、`--depth <n>` |
-| `search` | `--type <kind>`、`--path <dir>`、`--public` / `--internal` |
+| `search` | `--type <kind>`、`--path <prefix\|glob>`、`--public` / `--internal` |
 | `context` | `--task <text>`、`--context-lines <n>` |
 | `api-diff` | `--base <ref\|file>`、`--fail-on <breaking\|additive\|ambiguous>` |
 | `similar` | `--top <n>`、`--scope <public\|all>` |
@@ -123,5 +123,26 @@ v1.24 对本章做了结构性重排（P2-01/P2-02），并修复 v1.23 中参�
 | 长任务进度 | stderr 刷新 | stderr 输出有限行数摘要（不刷屏） |
 | 分页 | 按 `--pager` | 强制 off |
 
-**硬规则**：任何命令在非 TTY 下都不得因等待输入而阻塞。检测到需要输入且没有 `--yes` / 必需参数时，立即以 64 退出并打印"缺失的参数名 + 可直接复制的完整命令"。这是 CI 与 Agent 场景的基本要求。---
+**硬规则**：任何命令在非 TTY 下都不得因等待输入而阻塞。检测到需要输入且没有 `--yes` / 必需参数时，立即以 64 退出并打印"缺失的参数名 + 可直接复制的完整命令"。这是 CI 与 Agent 场景的基本要求。
+
+---
+
+## 0.1.0 实现补充：检索参数、颜色与进度
+
+**检索**：`search [term]` 的 `term` 可为符号片段、路径、文件名或 glob；`--path` 由“路径前缀”扩展为“前缀 / 路径段 / glob”。示例：
+
+```bash
+nex search useOver
+nex search "useOver*"
+nex search Button.vue
+nex search "*.vue"
+nex search "src/**/*.ts"
+nex search trim --path "src/utils/**" --type fn
+```
+
+返回体在 `items`（符号）之外新增 `files`（文件条目）与 `query`（`term` / `mode` / `pathFilter` / `fuzzy`）；`counts.symbols`、`counts.files` 分别计数。匹配排序为精确 → 前缀 → 子串 → 子序列；子序列仅在长度 ≥ 3 时启用。
+
+**颜色**：`--color auto` 在 TTY 且未设置 `NO_COLOR` 时启用；`--color always` **显式覆盖** `NO_COLOR`，用于终端或包装器全局设置 `NO_COLOR` 的场景；`--color never` / `--no-color` 关闭。`pretty` 使用语义色区分路径、位置、符号、关系等级、置信度、状态、风险与错误；颜色不承载唯一信息。
+
+**进度**：`build` / `update` 在 `stderr` 为 TTY 时显示单行刷新进度条（stage 比例 + 已用时间 + 当前阶段信息），`root-done` / `root-failed` / `workspace-done` 收尾换行；`--quiet` 或非 TTY 时退化为有限阶段行，不刷屏。
 

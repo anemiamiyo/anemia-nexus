@@ -20,11 +20,13 @@ import { recoverWorkspace, needsRecovery } from '../store/recovery.js';
 import {
   findSymbolsByName,
   openReadStore,
+  readAllSymbols,
   readArchitectureModules,
   readArchitectureViolations,
   readCalls,
   readComponent,
   readDependencies,
+  readFileRecords,
   readReferencesTo,
   readSymbolById,
   searchSymbols,
@@ -35,6 +37,17 @@ import { readHistory } from '../store/history.js';
 import { readSurface } from '../surface/store.js';
 import { buildSurfaceLookup, type SurfaceLookup } from '../surface/service.js';
 import type { SurfaceEntry, SurfaceInternalRecord } from '../surface/types.js';
+import {
+  classifySearch,
+  matchPathFilter,
+  scoreFile,
+  scoreSymbol,
+  sortFileMatches,
+  sortSymbolMatches,
+  type FileMatch,
+  type SearchQueryInfo,
+  type ScoredSymbol,
+} from './fuzzy.js';
 
 export interface QueryOptions {
   projectRoot: string;
@@ -652,6 +665,17 @@ export async function queryReferences(
 export interface SearchQueryResult {
   envelope: QueryEnvelope<SearchItem>;
   notes: string[];
+  files: FileMatch[];
+  query: SearchQueryInfo;
+}
+
+function symbolMatchesFilter(
+  symbol: SymbolRecord,
+  filter: { kind?: string; publicOnly?: boolean },
+): boolean {
+  if (filter.kind !== undefined && filter.kind !== '' && symbol.kind !== filter.kind) return false;
+  if (filter.publicOnly !== undefined && symbol.isPublic !== filter.publicOnly) return false;
+  return true;
 }
 
 export async function querySearch(
@@ -664,6 +688,11 @@ export async function querySearch(
   const groups: Array<RootGroup<SearchItem>> = [];
   const notes: string[] = [];
   const namesByRoot = new Map<string, Set<string>>();
+  const query = classifySearch(term, filters.pathPrefix ?? null);
+  const fileMatches: FileMatch[] = [];
+  const symbolLimit = 200;
+  const fileLimit = 100;
+
   for (const root of selection.roots) {
     const store = openReadStore(databasePath(options.projectRoot, root.rootId));
     if (store === null) {
@@ -671,21 +700,46 @@ export async function querySearch(
       continue;
     }
     try {
-      const symbols = searchSymbols(store, {
-        name: term,
-        kind: filters.kind,
-        pathPrefix: filters.pathPrefix,
-        publicOnly: filters.publicOnly,
-      });
+      const scored = new Map<string, ScoredSymbol>();
+      const addSymbol = (symbol: SymbolRecord): void => {
+        if (!symbolMatchesFilter(symbol, filters)) return;
+        if (!matchPathFilter(symbol.path, query.pathFilter)) return;
+        const score = scoreSymbol(symbol, query.term);
+        if (score === null) return;
+        const existing = scored.get(symbol.symbolId);
+        if (existing === undefined || existing.score < score.score) {
+          scored.set(symbol.symbolId, { symbol, score: score.score, match: score.match });
+        }
+      };
+
+      // Substring candidates come from SQLite; path/glob queries and sparse
+      // results fall back to the full (bounded) symbol listing for ranking.
+      const needsPathScan =
+        query.mode === 'glob' ||
+        query.mode === 'path' ||
+        query.mode === 'file' ||
+        (query.term === '' && query.pathFilter !== null);
+      if (needsPathScan) {
+        for (const symbol of readAllSymbols(store, 20000)) addSymbol(symbol);
+      } else {
+        const candidates = searchSymbols(store, {
+          name: query.term,
+          kind: filters.kind,
+          pathPrefix: undefined,
+          publicOnly: filters.publicOnly,
+          limit: 1000,
+        });
+        for (const symbol of candidates) addSymbol(symbol);
+        if (scored.size < 5 && query.term.length >= 3) {
+          for (const symbol of readAllSymbols(store, 20000)) addSymbol(symbol);
+        }
+      }
+
+      const ranked = sortSymbolMatches([...scored.values()]).slice(0, symbolLimit);
       const lookup = loadSurfaceLookup(options.projectRoot, root.rootId, context);
-      const items = symbols.map((symbol) =>
-        toSymbolItem(store, root.rootId, symbol, false, lookup),
+      const items = ranked.map((entry) =>
+        toSymbolItem(store, root.rootId, entry.symbol, false, lookup),
       );
-      items.sort((left, right) => {
-        if (left.name !== right.name) return left.name < right.name ? -1 : 1;
-        if (left.path !== right.path) return left.path < right.path ? -1 : 1;
-        return left.startLine - right.startLine;
-      });
       namesByRoot.set(root.rootId, new Set(items.map((item) => `${item.name}\u0000${item.kind}`)));
       groups.push(
         rootGroup(root, items, {
@@ -697,7 +751,34 @@ export async function querySearch(
           partial: root.staleness === 'fresh' ? 0 : items.length,
         }),
       );
-      if (items.length === 0) {
+
+      let rootFileMatches = 0;
+      if (query.term !== '' || query.pathFilter !== null) {
+        const files = readFileRecords(store, 20000);
+        const matchedFiles: FileMatch[] = [];
+        for (const file of files) {
+          if (!matchPathFilter(file.path, query.pathFilter)) continue;
+          const score = scoreFile(file, query.term);
+          if (score === null) continue;
+          const name = file.path.slice(file.path.lastIndexOf('/') + 1);
+          const extension = name.includes('.') ? name.slice(name.lastIndexOf('.')) : '';
+          matchedFiles.push({
+            rootId: root.rootId,
+            path: file.path,
+            name,
+            extension,
+            language: file.language,
+            sizeBytes: file.sizeBytes,
+            isGenerated: file.isGenerated,
+            score: score.score,
+            match: score.match,
+          });
+        }
+        rootFileMatches = Math.min(matchedFiles.length, fileLimit);
+        fileMatches.push(...sortFileMatches(matchedFiles).slice(0, fileLimit));
+      }
+
+      if (items.length === 0 && rootFileMatches === 0) {
         notes.push(`root ${root.rootId}: no matches within the covered files`);
       }
     } finally {
@@ -715,6 +796,12 @@ export async function querySearch(
       seen.add(name);
     }
   }
+  sortFileMatches(fileMatches);
+  if (groups.every((group) => group.items.length === 0) && fileMatches.length === 0) {
+    notes.push(
+      `no matches for ${JSON.stringify(query.term)} (${query.mode}); check the spelling, widen --path, or run nex update`,
+    );
+  }
   const result = groupedEnvelope({
     command: 'search',
     selection,
@@ -725,7 +812,9 @@ export async function querySearch(
     mode: modeFor(selection.roots),
     globalAmbiguous,
   });
-  return { envelope: result, notes };
+  result.counts.files = fileMatches.length;
+  result.counts.symbols = result.counts.total;
+  return { envelope: result, notes, files: fileMatches, query };
 }
 
 export function manifestFor(projectRoot: string, rootId: string): ReturnType<typeof readManifest> {

@@ -90,7 +90,27 @@ export type {
   DependencyItem,
   DependencyQueryResult,
 } from './query/service.js';
+export {
+  classifySearch,
+  globToRegExp,
+  hasGlob,
+  matchGlob,
+  matchPathFilter,
+  normalizeTerm,
+  scoreFile,
+  scoreSymbol,
+  sortFileMatches,
+  sortSymbolMatches,
+} from './query/fuzzy.js';
+export type {
+  FileMatch,
+  SearchMode,
+  SearchQueryInfo,
+  ScoredSymbol,
+  SymbolScore,
+} from './query/fuzzy.js';
 export { openReadStore } from './store/read.js';
+export type { FileRecord } from './store/read.js';
 export {
   deriveRootState,
   beginIndexing,

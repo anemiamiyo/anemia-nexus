@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { PACKAGE_VERSION } from './version.js';
+
 export interface McpProbeResult {
   ok: boolean;
   protocolVersion: string | null;
@@ -144,7 +146,7 @@ export async function probeMcpServer(options: ProbeOptions): Promise<McpProbeRes
       params: {
         protocolVersion: '2025-06-18',
         capabilities: {},
-        clientInfo: { name: 'nex-doctor', version: '0.0.0' },
+        clientInfo: { name: 'nex-doctor', version: PACKAGE_VERSION },
       },
     });
   });
