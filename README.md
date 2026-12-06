@@ -27,7 +27,7 @@ Phase 01 交付了 TS/TSX 的符号与引用索引、CLI 骨架、`status` / `do
 
 | 前置条件   | 要求                                 | 不满足的后果                                               |
 | ---------- | ------------------------------------ | ---------------------------------------------------------- |
-| 类型检查   | 能通过 tsc，建议 strict              | 降级为 `syntax-only`，引用/影响结论不得作确定性依据        |
+| 类型检查   | 能通过 tsc；Vue 3 root 用 language-core 投影检查 | 降级为 `syntax-only`，引用/影响结论不得作确定性依据；`init` 以 E15 终止并列出错误 |
 | 类型完整度 | 避免 any 泛滥与隐式类型              | 只建议使用检索，不建议依赖影响分析                         |
 | 路径别名   | 写入 tsconfig 或 `nexus.config.json` | 别名解析失败，跨包引用降为 heuristic                       |
 | 多根工作区 | 每个 package 可独立 typecheck        | 未识别 root 不进入索引；跨 root 只允许已声明依赖 + exports |
@@ -35,6 +35,8 @@ Phase 01 交付了 TS/TSX 的符号与引用索引、CLI 骨架、`status` / `do
 | 运行环境   | Node ≥ 22.16.0                       | 启动即 E14 退出，不提供降级驱动                            |
 
 **框架支持**：TS/TSX 开箱可用；Vue 3 限于可解析类型与四类模板边，复杂 Props/Slot 显式降级；CSS/SCSS/Less 只做文件级依赖；HTML 文件级引用为 opt-in（默认关）；Svelte、Angular 等 v1 不提供适配。
+
+**Vue root 的独立 typecheck**：含 `.vue` 的 root 不再用裸 `tsc` 判定（裸 `tsc` 必然对 `./X.vue` 报 TS2307），而用随包锁定的 `@vue/language-core` + `@volar/typescript` 在进程内做同源的 Vue 类型检查，覆盖 `.vue` 脚本与模板。为守住「不执行被分析项目代码」的边界，**不加载**项目 `vueCompilerOptions.plugins`，使用 language-core 默认编译器选项；项目自定义插件带来的额外检查不在本工具的 gate 内（项目自身 `vue-tsc` 仍应通过）。普通 TS/TSX root 仍走原 `tsc -p --noEmit` 子进程路径，不受影响。
 
 **不推荐**：中小型项目、个人/娱乐项目、实验性原型、无公共 API 契约的单人仓库、无法保证类型检查通过的项目。共同点是固定成本高于收益。
 
@@ -149,6 +151,7 @@ anemia-nexus/
 │   ├── cli/                        # anemia-cli：src/{cli,render,context,assets,mcp-probe,main}.ts；bin: nex/anex/anemia
 │   ├── mcp/                        # anemia-mcp：8 工具 / stdio / 双轨输出 / refresh 护栏 / watch
 │   └── adapter-vue/                # anemia-adapter-vue（占位）
+├── skills/nexus/SKILL.md           # Agent Skill：MCP-only 调用纪律（nex print skill 读取同一文件）
 ├── tools/perf/                     # F11 生成器 + P1–P8 性能采集（含 P7 MCP）
 ├── tools/release/                  # 3.4 发布验证（npm pack + 独立安装）
 ├── eslint.config.js
@@ -296,18 +299,67 @@ node packages/cli/dist/main.js doctor --dump-vue-map src/App.vue   # 打印投�
 
 本项目是 Node 库与 CLI，不是前端应用，**没有常驻 dev server**。开发期使用 `npm run test:watch`、编辑器类型检查、`npm run build` 与 `node packages/cli/dist/main.js`；CLI 不启动任何后台常驻进程。
 
-### 7.1 安装后的手动接入（Phase 07 已提供）
+### 7.1 接入方式（Agent 只走 MCP；CLI 只属于人类与 CI）
 
-以下四步来自 21.1，**工具实现后才可执行**；工具只打印接入物料，不代写任何配置文件：
+接入前必须把两条通道分开，**不允许同一个 Agent 混用 MCP 与 CLI**：
 
-1. **MCP**：运行 `nex print mcp-config --client dsh`，把打印出的 JSON 合并到平台 MCP 配置，重启平台。
-2. **AGENTS.md**：运行 `nex print agents`，把片段粘贴到项目根 `AGENTS.md`；已存在则追加，不覆盖原内容。
-3. **Skill**：从仓库下载 `skills/nexus`，复制到平台 skills 目录（dsh 为 `~/.dsh/skills/nexus`，以平台文档为准）。
-4. **验证**：`nex status` 应返回 `state: uninitialized` 或 `ready`；已完成 build 的项目应为 `ready` 且 `staleness: fresh`。
+| 角色 | 唯一允许的通道 | 说明 |
+| --- | --- | --- |
+| AI Agent | **MCP 8 工具**：`status` / `search` / `symbol` / `references` / `deps` / `impact` / `context` / `refresh` | 不执行 `nex` / `anex` / `anemia` / `npx nex`，不用 shell、grep 或文件搜索代替 MCP 查询；MCP 不可用时停止并声明「本次未使用 Nexus」，不得降级 |
+| 人类 / CI | **CLI**：`init` / `build` / `update` / `api-diff` / `postflight` / `verify` / `doctor` 等 | 建立与维护索引、API 基线差分、提交前门禁 |
 
-工具不提供 `--write-*` / `--install` 参数；MCP 配置、AGENTS 片段与 Skill 一律只打印到终端。
+以下步骤是**人类在终端完成的一次性接入**；Agent 不执行这些命令：
 
-**MCP 运行模式**：`nex mcp` 为手动模式（只提供 `refresh` 显式调用）；`nex mcp --watch` 监听文件、500ms 去抖后增量刷新；`nex mcp --read-only` 不监听、不注册 `refresh`、永不写索引（工具列表 7 个）；`nex mcp --auto-bootstrap` 在已有配置但无索引时后台构建，`status` 返回 `staleness: indexing` 与进度，其余工具返回「未就绪」而非错误码。`refresh` 只做增量：遇到全局重建条件、超过 200 个改动文件或锁被占用时分别拒绝，不静默改跑全量；`buildFingerprint` 未变化时返回 `noop: true` 且零写入。
+```bash
+# 0. 构建并建立索引（索引缺失时 MCP 只能返回 uninitialized 引导，不能替 Agent 建库）
+npm run build
+node packages/cli/dist/main.js init --roots all --write-config --yes
+node packages/cli/dist/main.js build
+
+# 1. 生成 MCP 配置：打印到 stdout，不写文件
+node packages/cli/dist/main.js print mcp-config --client dsh
+```
+
+把打印出的 JSON 合并进平台的 MCP 配置并重启平台。配置固定为可执行的本地入口，包含 `--project <项目根>`，因此客户端从任意工作目录拉起都能索引本项目；换项目时只改 `--project`：
+
+```json
+{
+  "mcpServers": {
+    "anemia-nexus": {
+      "command": "<node 可执行文件绝对路径>",
+      "args": [
+        "<仓库>/packages/cli/dist/main.js",
+        "mcp",
+        "--project",
+        "<项目根绝对路径>"
+      ]
+    }
+  }
+}
+```
+
+> 早期示例中的 `npx -y anemia-nexus mcp` 不可用：本仓库的 CLI 包是私有包，命令名是 `nex` / `anex` / `anemia`。请使用 `nex print mcp-config` 打印的实际路径。需要后台增量刷新时在 `args` 末尾追加 `--watch`；审计/共享环境用 `--read-only`。
+
+```bash
+# 2. AGENTS.md：把 MCP-only 纪律贴到项目根 AGENTS.md（已存在则追加）
+node packages/cli/dist/main.js print agents
+
+# 3. Skill：仓库内已提供 skills/nexus/SKILL.md，复制到平台 skills 目录
+cp -r skills/nexus ~/.dsh/skills/nexus        # 以平台文档为准
+node packages/cli/dist/main.js print skill     # 打印同一份内容，便于核对
+```
+
+**接入后的验收（必须走 MCP，不走 CLI）**：
+
+1. 第一个调用是 `status`：`state` 应为 `ready`，`staleness` 应为 `fresh`；若是 `uninitialized`，说明第 0 步未完成，由人类补 `init` / `build`。
+2. 用 `search` 找一个已知符号，再用 `symbol` 看签名与 `references` 看引用三分类计数。
+3. 修改公共 API 前调用 `impact`；`api-diff` 与 `postflight` 没有 MCP 工具，由人类或 CI 在终端执行。
+
+多 root 项目必须显式限定范围：从 `status.roots` 取 `rootId`，在 MCP 调用里传 `root`（单个）或 `roots`（多个 / `all`），不要依赖服务端 cwd 或让工具「取第一个」；未限定且 cwd 不在单一 root 内时返回 E16 候选列表。
+
+工具不提供 `--write-*` / `--install` 参数；MCP 配置、AGENTS 片段与 Skill 一律只打印/只读，不代写任何文件。**Skill 不会被工具自动安装**，必须按上面的命令复制；仓库缺少该文件时 `nex print skill` 只能输出内置最小版本。
+
+**MCP 运行模式**：`nex mcp` 为手动模式（只提供 `refresh` 显式调用）；`nex mcp --watch` 监听文件、500ms 去抖后增量刷新；`nex mcp --read-only` 不监听、不注册 `refresh`、永不写索引（工具列表 7 个）；`nex mcp --auto-bootstrap` 在已有配置但无索引时后台构建，`status` 返回 `staleness: indexing` 与进度，其余工具返回「未就绪」而非错误码。`refresh` 只做增量：遇到全局重建条件、超过 200 个改动文件或锁被占用时分别拒绝，不静默改跑全量；`buildFingerprint` 未变化时返回 `noop: true` 且零写入。Agent 只能通过 MCP `refresh` 请求增量；全量重建、`update --rebuild-affected` 等仍由人类在终端执行。
 
 **诊断与修复**：`nex doctor --mcp` 在系统临时目录拉起真实 MCP 子进程做 `initialize` + `tools/list`（不写任何配置）；`nex doctor --repair` 只修 `.nexus/` 派生数据（恢复、manifest 重写、pending/tmp 清理、`workspace.json` 重建、孤儿 root 目录清理），不碰源码、配置与 `nexus.baseline.json`；非 TTY 必须 `--yes`，否则以 64 退出。
 
@@ -487,7 +539,7 @@ node packages/cli/dist/main.js doctor --dump-vue-map src/App.vue   # 打印投�
 
 **Phase 00 的结论具有否决权**：任一 P0 项无法验证通过，必须停止并提交架构调整申请，不得"先做着看"。Phase 00–06 已关闭；Phase 07 已实现并通过 similar / duplicates / context / MCP / print / doctor repair / 发布验证门禁，等待负责人评审。**未经书面批准不得进入后续阶段。**
 
-未来接入顺序（工具实现后，按 21.1）：安装 → 手动接入（MCP / AGENTS.md / Skill）→ `nex init` → `nex build` → `nex status`。工具只打印接入物料，不代写任何配置文件。
+未来接入顺序（21.1，按 7.1 的通道纪律执行）：安装/构建 → `nex init` → `nex build`（人类在终端完成）→ 接入 MCP / AGENTS.md / Skill → 以 MCP `status` 验收；Agent 全程只调用 MCP，不执行 CLI。工具只打印接入物料，不代写任何配置文件。
 
 ---
 

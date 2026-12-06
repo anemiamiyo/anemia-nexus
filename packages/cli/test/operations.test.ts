@@ -4,8 +4,9 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { run } from '../src/cli.js';
+import { skillAsset } from '../src/assets.js';
 import { probeMcpServer } from '../src/mcp-probe.js';
-import { cleanup, indexFixture, type IndexedFixture } from '../../core/test/helpers.js';
+import { REPO_ROOT, cleanup, indexFixture, type IndexedFixture } from '../../core/test/helpers.js';
 
 const originalCwd = process.cwd();
 const directories: string[] = [];
@@ -62,24 +63,34 @@ describe('nex print integration assets (14.2/14.3)', () => {
       const payload = JSON.parse(result.stdout) as {
         mcpServers: Record<string, { command: string; args: string[] }>;
       };
-      expect(payload.mcpServers['anemia-nexus']?.command).toBe('npx');
-      expect(payload.mcpServers['anemia-nexus']?.args).toContain('mcp');
+      const server = payload.mcpServers['anemia-nexus'];
+      expect(server?.command).not.toBe('npx');
+      expect(server?.command.length).toBeGreaterThan(0);
+      expect(server?.args).toContain('mcp');
+      const projectIndex = server?.args.indexOf('--project') ?? -1;
+      expect(projectIndex).toBeGreaterThan(-1);
+      expect(server?.args[projectIndex + 1]).toBe(indexed.directory.replaceAll('\\', '/'));
     }
     const after = fs.readdirSync(indexed.directory, { recursive: true }).length;
     expect(after).toBe(before);
   });
 
-  it('prints an AGENTS template and a Skill template without writing', async () => {
+  it('prints an MCP-only AGENTS template and the repository Skill without writing', async () => {
     const indexed = await fixture();
     const agents = await runCli(['print', 'agents'], indexed.directory);
     expect(agents.code).toBe(0);
-    expect(agents.stdout).toContain('nex status');
-    expect(agents.stdout).toContain('## 配置');
+    expect(agents.stdout).toContain('只允许通过 MCP');
+    expect(agents.stdout).toContain('MCP `status`');
+    expect(agents.stdout).not.toContain('nex status');
     expect(agents.stdout).toContain('## 格式');
     const skill = await runCli(['print', 'skill'], indexed.directory);
     expect(skill.code).toBe(0);
     expect(skill.stdout).toContain('name: nexus');
-    expect(skill.stdout).toContain('起步');
+    expect(skill.stdout).toContain('只走 MCP');
+    expect(skill.stdout).toBe(
+      fs.readFileSync(path.join(REPO_ROOT, 'skills', 'nexus', 'SKILL.md'), 'utf8'),
+    );
+    expect(skillAsset()).toBe(skill.stdout);
   });
 
   it('keeps the compatibility aliases equivalent', async () => {

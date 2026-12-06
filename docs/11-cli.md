@@ -1,4 +1,4 @@
-<!-- 来源：《Anemia Nexus》技术设计与开发任务书 v1.24 · 第 11 章 CLI 命令设计；原文照录，未修改技术内容。 -->
+<!-- 来源：《Anemia Nexus》技术设计与开发任务书 v1.24 · 第 11 章 CLI 命令设计；正文原文照录。11.1 的通道纪律与 11.3 的 mcp --project 为 Phase 07 实现裁定补充（2026-11-13）。 -->
 
 # 11. CLI 命令设计
 
@@ -33,6 +33,8 @@ v1.24 对本章做了结构性重排（P2-01/P2-02），并修复 v1.23 中参�
 | 测试 | `nex test` | 运行夹具与一致性测试 | 写临时目录 |
 
 兼容别名（保留，不推荐新使用）：`nex query` → `nex search`；`nex mcp-config` → `nex print mcp-config`；`nex agents` → `nex print agents`；`nex skill` → `nex print skill`。别名在 `--help` 中不出现在主列表，仅在"兼容"附注中列出。
+
+**通道纪律（Phase 07 实现裁定，详见 14.0）**：CLI 面向人类与 CI；AI Agent 只允许通过 MCP 的 8 个工具访问 Nexus，禁止执行 `nex` / `anex` / `anemia` / `npx nex`，禁止把 CLI 当作 MCP 的备用路径。因此 11.3 的查询类命令不构成 Agent 的调用面。
 
 ## 11.2 全局参数（所有命令通用）
 
@@ -86,7 +88,7 @@ v1.24 对本章做了结构性重排（P2-01/P2-02），并修复 v1.23 中参�
 | `preflight` / `postflight` | `--base <ref>`、`--fail-on <...>`、`--report <md\|json>` |
 | `verify` | `--only <ids>`、`--dry-run` |
 | `print` | `<asset>`（必填，三选一）、`--client <dsh\|claude\|cursor>`（仅 mcp-config） |
-| `mcp` | `--watch`、`--read-only`、`--auto-bootstrap` |
+| `mcp` | `--watch`、`--read-only`、`--auto-bootstrap`、`--project <path>`（MCP 客户端从任意 cwd 拉起时指定项目根） |
 | `test` | `--fixtures <dir>`、`--project <name>`、`--scale <n>` |
 
 ## 11.4 格式与优先级

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { describe, expect, it } from 'vitest';
+import ts from 'typescript';
 import {
   buildWorkspace,
   loadConfig,
@@ -20,6 +21,7 @@ import {
   sourceToGenerated,
   type VueProjection,
 } from '../src/vue/project.js';
+import { shadowCompilerOptions } from '../src/vue/shadow.js';
 import { cleanup, indexFixture, makeProject, initProject, REPO_ROOT } from './helpers.js';
 
 const SELF = {
@@ -29,6 +31,25 @@ const SELF = {
   projectRoot: '.',
   nodeVersion: process.versions.node,
 };
+
+describe('shadow tsconfig serialization', () => {
+  it('writes lib option names instead of resolved lib file paths', () => {
+    const serialized = shadowCompilerOptions(
+      {
+        lib: ['lib.es2022.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'],
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ESNext,
+        moduleResolution: ts.ModuleResolutionKind.Bundler,
+      } as ts.CompilerOptions,
+      REPO_ROOT,
+      path.join(REPO_ROOT, '.nexus', 'tmp', 'vue', 'shadow-test'),
+    );
+    expect(serialized.lib).toEqual(['es2022', 'dom', 'dom.iterable']);
+    expect(serialized.target).toBe('ES2022');
+    expect(serialized.module).toBe('ESNext');
+    expect(serialized.moduleResolution).toBe('Bundler');
+  });
+});
 
 interface GoldenSymbols {
   [file: string]: string[];

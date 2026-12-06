@@ -69,6 +69,19 @@ const INHERITED_OPTIONS = [
   'customConditions',
 ] as const;
 
+/**
+ * `parseJsonConfigFileContent` resolves `lib` to lib file names
+ * (`lib.es2022.d.ts`), but a tsconfig file must contain option names
+ * (`es2022`). Writing the resolved paths makes SCIP's config parser reject the
+ * whole tsconfig with TS6046.
+ */
+function libEntryToOptionName(entry: unknown): unknown {
+  if (typeof entry !== 'string') return entry;
+  const base = path.basename(entry);
+  if (!base.startsWith('lib.') || !base.endsWith('.d.ts')) return entry;
+  return base.slice('lib.'.length, -'.d.ts'.length);
+}
+
 /** Serializes the semantically relevant part of the real tsconfig for SCIP. */
 export function shadowCompilerOptions(
   options: ts.CompilerOptions,
@@ -82,6 +95,7 @@ export function shadowCompilerOptions(
     if (value === undefined || value === null) continue;
     output[key] = value;
   }
+  if (Array.isArray(output.lib)) output.lib = output.lib.map(libEntryToOptionName);
   // ts.parseJsonConfigFileContent returns numeric enum values; a tsconfig file
   // requires names (e.g. "ES2022" instead of 9).
   for (const [key, enumObject] of [

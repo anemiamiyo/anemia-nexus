@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 
 import {
   buildWorkspace,
@@ -223,6 +224,16 @@ function selfInfo(context: CliContext): StatusReport['self'] {
   };
 }
 
+/**
+ * Absolute path of the script an MCP client should launch. Running through a
+ * bin shim or from source (tests) falls back to the module URL.
+ */
+function entryScriptPath(): string {
+  const invoked = process.argv[1] ?? '';
+  if (/\.[cm]?js$/.test(invoked)) return path.resolve(invoked);
+  return fileURLToPath(import.meta.url);
+}
+
 function addExamples(command: Command, examples: readonly string[]): Command {
   return command.addHelpText(
     'after',
@@ -319,9 +330,16 @@ export function buildProgram(): Command {
           suggestion: 'Use --client dsh|claude|cursor.',
         });
       }
-      process.stdout.write(mcpConfigAsset(clientRaw));
+      process.stdout.write(
+        mcpConfigAsset(clientRaw, {
+          entryPath: entryScriptPath(),
+          projectRoot: context.projectRoot,
+        }),
+      );
       if (!context.quiet) {
-        writeStderr(`Merge this JSON into ${clientTarget(clientRaw)}; nothing was written.`);
+        writeStderr(
+          `Merge this JSON into ${clientTarget(clientRaw)}; replace --project if the MCP client must index another checkout. Nothing was written.`,
+        );
       }
     } else {
       if (clientValue !== undefined) {
@@ -1481,8 +1499,9 @@ export function buildProgram(): Command {
       .helpGroup('Access')
       .option('--watch', 'watch files and refresh the index incrementally')
       .option('--read-only', 'never write the index; refresh is not registered')
-      .option('--auto-bootstrap', 'build the index in the background when it is missing'),
-    ['nex mcp', 'nex mcp --watch', 'nex mcp --read-only'],
+      .option('--auto-bootstrap', 'build the index in the background when it is missing')
+      .option('--project <path>', 'project root the server indexes (default: current directory)'),
+    ['nex mcp', 'nex mcp --watch', 'nex mcp --read-only', 'nex mcp --project D:/work/frontend'],
   );
   mcp.action(async (_options, command: Command) => {
     await execute(command, async (context) => {
@@ -1490,6 +1509,9 @@ export function buildProgram(): Command {
       const watch = opts.watch === true;
       const readOnly = opts.readOnly === true;
       const autoBootstrap = opts.autoBootstrap === true;
+      const projectOption = typeof opts.project === 'string' ? opts.project.trim() : '';
+      const projectRoot =
+        projectOption === '' ? context.projectRoot : path.resolve(context.cwd, projectOption);
       if (readOnly && watch) {
         throw nexusError('E00', '--read-only cannot be combined with --watch', {
           reason: 'watch refreshes the index and is a write path',
@@ -1504,8 +1526,8 @@ export function buildProgram(): Command {
       }
       const self = selfInfo(context);
       const started = await startMcpServer({
-        projectRoot: context.projectRoot,
-        cwd: context.cwd,
+        projectRoot,
+        cwd: projectRoot,
         trustConfig: context.trustConfig,
         readOnly,
         watch,

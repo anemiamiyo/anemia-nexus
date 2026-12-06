@@ -27,6 +27,8 @@ export default defineConfig({
     'node:url',
     'node:util',
     '@sourcegraph/scip-typescript',
+    '@volar/typescript',
+    '@volar/typescript/*',
     '@vue/compiler-dom',
     '@vue/compiler-sfc',
     '@vue/language-core',
