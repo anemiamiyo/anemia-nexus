@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Independent tsserver Oracle for Phase 01 reference correctness
- * (docs/17-testing.md, docs/phase-01/02-plan-and-gates.md 2.1).
+ * (docs/17-testing.md, docs/24-implementation-status.md 24.5).
  *
  * This module depends only on the TypeScript compiler and the fixture; it must
  * never import packages/* or reuse the SCIP mapping implementation.

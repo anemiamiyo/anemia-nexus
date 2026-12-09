@@ -114,8 +114,32 @@ export function assignIdentities(
     let identityEvidence: string[] = declaration.isAnonymous
       ? ['position-anchored']
       : ['same-build'];
+    const importAlias = (
+      declaration as DeclarationRecord & {
+        importAlias?: { module: string; imported: string };
+      }
+    ).importAlias;
     const prior = previous.get(key);
-    if (prior !== undefined) {
+    if (importAlias !== undefined) {
+      // Import bindings stay queryable (the Vue oracle counts top-level script
+      // bindings) but are position-anchored aliases: two files importing the
+      // same name are two import sites, not one declaration colliding with
+      // itself. Name-based ids produced a `#hash` suffix per importing file
+      // (412 collisions on a real docs root, 92% of them aliases).
+      symbolId = computeAnonymousSymbolId({
+        rootId,
+        kind: declaration.kind,
+        path: declaration.path,
+        startLine: declaration.startLine,
+        startCol: declaration.startCol,
+        syntaxContextHash: declaration.syntaxContextHash,
+      });
+      identityConfidence = 'medium';
+      identityEvidence = [
+        'position-anchored',
+        `import-alias:${importAlias.module}:${importAlias.imported}`,
+      ];
+    } else if (prior !== undefined) {
       symbolId = prior.symbolId;
       identityConfidence = prior.confidence;
       identityEvidence = [...prior.evidence, 'same-locator'];

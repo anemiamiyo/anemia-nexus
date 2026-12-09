@@ -33,6 +33,19 @@ export interface GitChange {
   oldPath: string | null;
 }
 
+/** A git invocation that never started (missing binary, sandbox/EPERM). */
+function gitSpawnFailure(error: unknown): string | null {
+  if (typeof error !== 'object' || error === null) return null;
+  const record = error as { code?: unknown; syscall?: unknown; message?: unknown };
+  const code = typeof record.code === 'string' ? record.code : '';
+  const syscall = typeof record.syscall === 'string' ? record.syscall : '';
+  if (code !== '' && (syscall === '' || syscall.startsWith('spawn'))) return code;
+  if (typeof record.message === 'string' && /spawn .*(EPERM|EACCES|ENOENT)/.test(record.message)) {
+    return 'EPERM';
+  }
+  return null;
+}
+
 export function assertGitWorkTree(projectRoot: string): void {
   try {
     const value = execFileSync('git', ['-C', projectRoot, 'rev-parse', '--is-inside-work-tree'], {
@@ -41,7 +54,17 @@ export function assertGitWorkTree(projectRoot: string): void {
       windowsHide: true,
     }).trim();
     if (value !== 'true') throw new Error('not a work tree');
-  } catch {
+  } catch (error) {
+    const spawnFailure = gitSpawnFailure(error);
+    if (spawnFailure !== null) {
+      // An environment limit is not "this is not a git repository".
+      throw nexusError('E22', 'postflight could not start git', {
+        reason: `spawn git failed with ${spawnFailure}`,
+        suggestion:
+          'The environment blocked process creation (sandbox/ACL). Grant process-spawn permission or run postflight outside the sandbox; this is not a missing Git work tree.',
+        evidence: { spawnError: spawnFailure },
+      });
+    }
     throw nexusError('E00', 'postflight requires a Git work tree', {
       reason: 'git rev-parse --is-inside-work-tree failed',
       suggestion:

@@ -23,7 +23,7 @@
 | `process.kill(pid, 0)` | 判断锁 / indexing 标记的属主进程是否存活 | 随 Node 提供 | **已验证：Phase 06 锁与恢复测试** | 12.3.3、12.3.5 |
 | `process.versions.node` | 启动时版本校验（E14）与构建指纹 | 随 Node 提供 | **已验证：Phase 00 G6；Phase 01 E14 检查** | 2.2 第 2 条、5.11 |
 | `node:module` `registerHooks()` | TS 配置加载子进程的同步模块钩子，阻断网络/子进程模块 | **22.15.0** | **已验证：Phase 01（22.16.0 / 24.22.2）** | 18.3.2 |
-| Node Permission Model：`--permission`、`--allow-fs-read` | TS 配置子进程的文件系统与子进程边界 | **22.16.0** | **已验证：Phase 01 F17 用例** | 18.3.2；非 OS 级网络沙箱，残余风险见 Phase 01 报告 |
+| Node Permission Model：`--permission`、`--allow-fs-read` | TS 配置子进程的文件系统与子进程边界 | **22.16.0** | **已验证：Phase 01 F17 用例** | 18.3.2；非 OS 级网络沙箱，残余风险见 `24-implementation-status.md` |
 | `--experimental-strip-types` | 在独立子进程中加载 `nexus.config.ts` | **22.16.0** | **已验证：Phase 01（22.16.0 / 24.22.2）** | 18.3.2 |
 | `node:readline` `createInterface()` | TTY 下的 init / verify 交互确认（稳定 API，无实验标记） | 随 Node 提供 | **已验证：Phase 01 init；Phase 05 verify** | 11.6、18.4 |
 | `node:fs` `cpSync` | **仅测试夹具**复制；不进入产品运行路径 | 16.7.0（测试环境） | 已验证：Phase 01 测试；Phase 07 发布验证 | 17.1、3.4 |
@@ -39,4 +39,4 @@
 1. 表中「已验证」条目由 Phase 00 G6 双 Node 探针与 Phase 01 双 Node 测试共同确认；后续新增 API 仍必须先登记再使用。
 2. 未登记的内置 API 不得进入实现；确需使用时先补登记再提交。
 3. 本文件不复制架构说明；涉及「为什么这样选」的内容引用 `02-technical-baseline.md` 与 `03-tech-stack-and-build.md`。
-4. `--experimental-strip-types` 只支持可擦除语法；含 enum / namespace 值的 `.ts` 配置可能加载失败，这是已知限制（见 Phase 01 报告）。
+4. `--experimental-strip-types` 只支持可擦除语法；含 enum / namespace 值的 `.ts` 配置可能加载失败，这是已知限制（见 `24-implementation-status.md`）。

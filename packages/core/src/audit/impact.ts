@@ -14,6 +14,7 @@ import type { LoadedConfig } from '../config/load.js';
 import type { SurfaceDiff, SurfaceEntry } from '../surface/types.js';
 import { nexusError } from '../errors.js';
 import { prepareContext, selectScope, type QueryOptions } from '../query/service.js';
+import { selectSymbolMatch } from '../query/symbol-select.js';
 import { databasePath, manifestPath, readManifest } from '../store/manifest.js';
 import {
   fileCovered,
@@ -183,7 +184,8 @@ function resolveSymbol(store: ReadStore, identifier: string): SymbolRecord {
       suggestion: 'Run `nex search <name>` to check spelling.',
     });
   }
-  if (matches.length > 1) {
+  const selected = selectSymbolMatch(matches);
+  if (selected === null) {
     throw nexusError('E04', 'symbol name is ambiguous', {
       reason: `${matches.length} symbols match ${identifier}`,
       suggestion: 'Pass a symbolId or a fully qualified nameChain.',
@@ -197,7 +199,7 @@ function resolveSymbol(store: ReadStore, identifier: string): SymbolRecord {
       },
     });
   }
-  return matches[0] as SymbolRecord;
+  return selected;
 }
 
 function symbolTarget(rootId: string, symbol: SymbolRecord): ImpactTarget {
@@ -255,7 +257,21 @@ function resolveTarget(
     raw.includes('\\') ||
     raw.startsWith('.') ||
     /\.(ts|tsx|js|jsx|mjs|cjs|vue)$/i.test(raw);
-  if (pathLike || fileCovered(store, normalized)) {
+  if (pathLike) {
+    // A path-shaped target must exist in *this* root's index; otherwise a
+    // multi-root walk analyses the same file once per root and reports a risk
+    // for roots that do not own it (docs/10-impact-analysis.md 10.1).
+    if (fileCovered(store, normalized)) return fileTarget(rootId, normalized, 'file');
+    if (strict) {
+      throw nexusError('E05', 'impact target does not exist', {
+        reason: `${normalized} is not covered by root ${rootId}`,
+        suggestion: 'Check the root set or pass the path relative to the project root.',
+        evidence: { rootId, covered: false },
+      });
+    }
+    return null;
+  }
+  if (fileCovered(store, normalized)) {
     return fileTarget(rootId, normalized, 'file');
   }
   try {

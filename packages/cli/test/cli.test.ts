@@ -5,7 +5,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { run } from '../src/cli.js';
-import { cleanup, makeEmptyProject, makeProject } from '../../core/test/helpers.js';
+import { findProjectRoot } from '../src/context.js';
+import { cleanup, initProject, makeEmptyProject, makeProject } from '../../core/test/helpers.js';
 
 const originalCwd = process.cwd();
 
@@ -112,12 +113,13 @@ describe('lifecycle commands', () => {
     }
   });
 
-  it('init without --roots fails with E15 in non-interactive mode', async () => {
+  it('init without --roots fails with E00 (exit 64) in non-interactive mode', async () => {
     const directory = makeProject('F01-reexport-chain', 'cli-init-missing');
     try {
       const result = await runCli(['init', '--non-interactive'], directory);
-      expect(result.code).toBe(1);
-      expect(result.stdout).toContain('E15');
+      // Missing required parameter -> usage error (docs/11-cli.md 11.5/11.6).
+      expect(result.code).toBe(64);
+      expect(result.stdout).toContain('E00');
       expect(fs.existsSync(path.join(directory, '.nexus', 'nexus.config.json'))).toBe(false);
     } finally {
       cleanup(directory);
@@ -523,4 +525,56 @@ describe('API Surface commands', () => {
       cleanup(directory);
     }
   }, 180_000);
+});
+
+describe('root discovery and usage exit codes (P2-7 / P2-8)', () => {
+  it('maps a missing required argument to usage exit 64', async () => {
+    const directory = makeEmptyProject('cli-missing-arg');
+    try {
+      const result = await runCli(['references'], directory);
+      expect(result.code).toBe(64);
+      expect(result.stdout).toContain('E00');
+    } finally {
+      cleanup(directory);
+    }
+  });
+
+  it('prints the versioned status JSON Schema', async () => {
+    const directory = makeEmptyProject('cli-status-schema');
+    try {
+      const result = await runCli(['status', '--json-schema'], directory);
+      expect(result.code).toBe(0);
+      const schema = JSON.parse(result.stdout) as {
+        type: string;
+        properties: { command: { const: string } };
+      };
+      expect(schema.type).toBe('object');
+      expect(schema.properties.command.const).toBe('status');
+    } finally {
+      cleanup(directory);
+    }
+  });
+
+  it('finds the enclosing project from a subdirectory', async () => {
+    const directory = makeProject('F01-reexport-chain', 'cli-discover');
+    try {
+      await initProject(directory, { skipTypecheck: true });
+      const nested = path.join(directory, 'src');
+      fs.mkdirSync(nested, { recursive: true });
+      expect(findProjectRoot(nested)).toBe(directory);
+      const result = await runCli(['status', '--format', 'json'], nested);
+      expect(result.code).toBe(0);
+      const payload = JSON.parse(result.stdout) as {
+        config: { sourceKind: string };
+        state: string;
+      };
+      // Without upward discovery this read as "uninitialized / config none";
+      // after `init` the workspace snapshot already exists, so the correct
+      // reading from the sub-directory is ready + json config.
+      expect(payload.config.sourceKind).toBe('json');
+      expect(payload.state).toBe('ready');
+    } finally {
+      cleanup(directory);
+    }
+  });
 });

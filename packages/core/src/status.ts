@@ -75,6 +75,10 @@ export interface RootStatus {
   buildFingerprintPrefix: string | null;
   surfaceHash: string | null;
   surfaceEntries: number;
+  /** Warnings recorded inside `surface.json` (exports that could not be mapped). */
+  surfaceWarnings: string[];
+  /** Opaque export records that could not be mapped to a symbol. */
+  surfaceOpaque: number;
   degraded: string[];
   coverage: Coverage;
   vue: VueAnalysisSummary | null;
@@ -459,6 +463,8 @@ export async function statusReport(options: StatusOptions): Promise<StatusReport
         buildFingerprintPrefix: null,
         surfaceHash: null,
         surfaceEntries: 0,
+        surfaceWarnings: [],
+        surfaceOpaque: 0,
         degraded: [],
         coverage: { ...EMPTY_COVERAGE },
         vue: null,
@@ -522,6 +528,10 @@ export async function statusReport(options: StatusOptions): Promise<StatusReport
         : freshness.staleness === 'fresh'
           ? 'ready'
           : 'stale';
+    // Surface warnings are stored in surface.json, not in the manifest, so
+    // status/doctor used to report a clean build while the API Surface was
+    // silently empty (docs/06-api-surface.md, docs/16-nfr-and-errors.md).
+    const surfaceRead = readSurface(projectRoot, manifest.rootId);
     roots.push({
       rootId: manifest.rootId,
       rootPath: manifest.rootPath,
@@ -543,6 +553,8 @@ export async function statusReport(options: StatusOptions): Promise<StatusReport
         manifest.buildFingerprint === '' ? null : manifest.buildFingerprint.slice(0, 12),
       surfaceHash: manifest.surfaceHash ?? null,
       surfaceEntries: manifest.surfaceEntries ?? 0,
+      surfaceWarnings: surfaceRead.surface?.warnings ?? [],
+      surfaceOpaque: surfaceRead.surface?.opaque.length ?? 0,
       degraded: Array.isArray(manifest.degraded) ? manifest.degraded : [],
       coverage: {
         ...EMPTY_COVERAGE,
@@ -590,6 +602,17 @@ export async function statusReport(options: StatusOptions): Promise<StatusReport
     roots.map((root) => ({ rootId: root.rootId, rootPath: root.rootPath })),
     options.cwd ?? process.cwd(),
   );
+  for (const root of roots) {
+    if (root.surfaceWarnings.length === 0 && root.surfaceOpaque === 0) continue;
+    const empty = root.surfaceEntries === 0;
+    warnings.push({
+      code: 'E11',
+      message: `root ${root.rootId}: API Surface${empty ? ' has 0 public entries' : ''}${
+        root.surfaceOpaque > 0 ? ` (${root.surfaceOpaque} opaque export(s))` : ''
+      }${root.surfaceWarnings.length > 0 ? `: ${root.surfaceWarnings[0]}` : ''}`,
+      severity: 'warning',
+    });
+  }
   const staleness: StatusReport['staleness'] = roots.some((root) => root.staleness === 'failed')
     ? 'failed'
     : roots.some((root) => root.staleness === 'stale')

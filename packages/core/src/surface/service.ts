@@ -118,6 +118,13 @@ export function createSurfaceSnapshot(options: SnapshotOptions): SnapshotResult 
         warnings.push({ code: 'E11', message: `root ${rootId}: ${warning}`, severity: 'warning' });
       }
     }
+    if (read.surface.entries.length === 0 && read.surface.opaque.length > 0) {
+      warnings.push({
+        code: 'E11',
+        message: `root ${rootId}: API Surface resolved 0 public entries (${read.surface.opaque.length} opaque export record(s); first reason: ${read.surface.opaque[0]?.reason ?? 'unknown'}); a green API diff would be meaningless`,
+        severity: 'warning',
+      });
+    }
   }
   const surfaceHash = aggregateSurfaceHash(roots);
   return {
@@ -173,6 +180,19 @@ export function writeBaselineSnapshot(
   }
   const previous = existed ? readBaseline(filePath) : { baseline: null, error: null };
   const snapshot = createSurfaceSnapshot(options).snapshot;
+  for (const rootId of Object.keys(snapshot.roots).sort()) {
+    const root = snapshot.roots[rootId] as SurfaceRootSnapshot;
+    if (root.entries.length === 0 && (root.opaque.length > 0 || root.warnings.length > 0)) {
+      throw nexusError('E19', 'refusing to write an empty API baseline', {
+        reason: `root ${rootId} resolved 0 public entries (${root.opaque.length} opaque record(s)); first warning: ${
+          root.warnings[0] ?? 'none'
+        }`,
+        suggestion:
+          'Fix the Surface entry/exports configuration and rebuild; writing this baseline would hide every future API change.',
+        evidence: { rootId, opaque: root.opaque.length, warnings: root.warnings },
+      });
+    }
+  }
   const roots: SurfaceBaseline['roots'] = {};
   for (const rootId of Object.keys(snapshot.roots).sort()) {
     const root = snapshot.roots[rootId] as SurfaceRootSnapshot;

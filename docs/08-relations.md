@@ -76,5 +76,12 @@
 1. 同一条边在不同命令（references / impact / deps / context）中必须有一致的 `relationClass` 与 `confidence`，由同一份 Normalizer 输出产生，禁止各命令自行判定。
 2. `references` 的计数必须按三分类分别给出（`certain` / `heuristic` / `dynamic-unresolved`），不得只给一个总数。
 3. 当某符号存在 `unmapped` 映射时，该符号的引用计数必须标 `partial: true`，且 `counts.total` 旁必须显示 `counts.partial`。
-4. 任何"全集"字样只允许出现在 `certain` 且 `partial = false` 时；否则必须写作"当前覆盖范围内"。---
+4. 任何"全集"字样只允许出现在 `certain` 且 `partial = false` 时；否则必须写作"当前覆盖范围内"。
+
+## 8.4 导入绑定与 `.vue` 导入（v1.25 实现裁定）
+
+1. **`.vue` 静态导入是 `certain` 文件级边**：`ts.resolveModuleName` 不认识 `.vue`，因此依赖图对相对路径、`.vue` 文件与 tsconfig `paths` 别名做一次显式解析；`<script>` / `<script setup>` 内的 import / export-from / `import()` 由 AST 解析（`analysisEngine = vue-script`）。解析失败仍记 `dynamic-unresolved(not-found)`，不静默丢弃。
+2. **导入绑定是别名，不是独立语义目标**：名称查询（`symbol` / `references`）遇到"真实声明 + 同文件导入绑定"时优先返回真实声明；同一 `module + imported` 的边界绑定（跨 root 或第三方）合并为一个规范符号，不再为每个导入文件生成 `#hash` 变体（与 5.9 的"跨 root 不物化"一致）。
+3. **模板 `component-use` 指向组件符号本身**：导入绑定只作为解析入口；边与 `references` 的 target 是组件的 `symbolId`，因此 `references <Component>` 能命中模板消费方，`impact` 才能定位使用位置。
+4. 边界绑定在 `identityEvidence` 中带 `import-alias:<module>:<imported>`，查询输出可据此判断"这是导入别名而非本地声明"。
 

@@ -61,6 +61,7 @@ export {
   CAPABILITIES,
   buildOnboarding,
 } from './status.js';
+export { statusJsonSchema } from './status-schema.js';
 export type {
   StatusReport,
   StatusOptions,

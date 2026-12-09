@@ -1,3 +1,4 @@
+import path from 'node:path';
 import ts from 'typescript';
 
 import type {
@@ -10,6 +11,7 @@ import type {
 } from '../model.js';
 import type { SymbolKind } from '../index/symbol-id.js';
 import { sha256Hex } from '../util/hash.js';
+import { isInside, relativePosix } from '../util/paths.js';
 import { generatedToSource, offsetToPosition, type VueProjection } from './project.js';
 
 export interface GeneratedAnchor {
@@ -19,9 +21,24 @@ export interface GeneratedAnchor {
   nameCol: number;
 }
 
+export interface VueImportAlias {
+  /** Module specifier as written, e.g. `anemia-ui` or `./components/ChildCard.vue`. */
+  module: string;
+  /** Imported name: `default`, `*`, or the named export. */
+  imported: string;
+  /**
+   * Project-relative path of the declaration the alias points to when that
+   * declaration lives inside the indexed root; `null` for an external
+   * (cross-root / node_modules) target.
+   */
+  targetPath: string | null;
+}
+
 export interface VueDeclaration extends DeclarationRecord {
   generatedAnchor: GeneratedAnchor | null;
   isImport: boolean;
+  /** Import bindings are aliases, not first-class declarations (see 8 relations). */
+  importAlias?: VueImportAlias;
   syntheticComponent: boolean;
   componentMember: boolean;
 }
@@ -126,6 +143,7 @@ function addDeclaration(input: {
   isImport: boolean;
   isTypeOnly: boolean;
   structuralOverride?: string;
+  importAlias?: VueImportAlias;
   declarations: VueDeclaration[];
   ordinalCounters: Map<string, number>;
   synthetic?: boolean;
@@ -196,6 +214,7 @@ function addDeclaration(input: {
     sourceHash: projection.sourceHash,
     generatedAnchor: shadowAnchor(projection, generatedName, shadowDocPath, sf),
     isImport,
+    importAlias: input.importAlias,
     syntheticComponent: input.synthetic === true,
     componentMember: input.componentMember === true,
   };
@@ -481,6 +500,8 @@ function unwrapSetupBody(node: ts.Expression | undefined): ts.Block | null {
 
 export interface CollectVueOptions {
   program: ts.Program;
+  projectRoot: string;
+  rootAbs: string;
   rootId: string;
   projections: readonly VueProjection[];
   shadowAbsoluteByProjectPath: ReadonlyMap<string, string>;
@@ -501,6 +522,55 @@ export function collectVueSymbols(options: CollectVueOptions): VueSymbolCollecti
   let unmappedDeclarations = 0;
   const ordinalCounters = new Map<string, number>();
   const checker = options.program.getTypeChecker();
+  const rootAbs = path.resolve(options.rootAbs);
+  const shadowAbsoluteToProject = new Map<string, string>();
+  for (const [projectPath, absolute] of options.shadowAbsoluteByProjectPath) {
+    shadowAbsoluteToProject.set(path.resolve(absolute), projectPath);
+  }
+
+  /**
+   * Resolve an import binding to the declaration it aliases. A `.vue` default
+   * import lands on the projected implementation in the shadow tree; a plain TS
+   * import lands on a source file. Anything outside the indexed root (a
+   * cross-root package or node_modules) stays a boundary alias.
+   */
+  const importAliasOf = (
+    nameNode: ts.Identifier,
+    moduleName: string,
+    imported: string,
+  ): VueImportAlias => {
+    let targetPath: string | null = null;
+    try {
+      const symbol = checker.getSymbolAtLocation(nameNode);
+      if (symbol !== undefined) {
+        const aliased =
+          (symbol.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(symbol) : symbol;
+        for (const declaration of aliased.declarations ?? []) {
+          const file = path.resolve(declaration.getSourceFile().fileName);
+          const projected = shadowAbsoluteToProject.get(file);
+          if (projected !== undefined) {
+            targetPath = projected;
+            break;
+          }
+          if (file.endsWith('.d.vue.ts')) {
+            const implementation = file.replace(/\.d\.vue\.ts$/, '.vue.ts');
+            const byImplementation = shadowAbsoluteToProject.get(implementation);
+            if (byImplementation !== undefined) {
+              targetPath = byImplementation;
+              break;
+            }
+          }
+          if (isInside(rootAbs, file) && !declaration.getSourceFile().isDeclarationFile) {
+            targetPath = relativePosix(options.projectRoot, file);
+            break;
+          }
+        }
+      }
+    } catch {
+      targetPath = null;
+    }
+    return { module: moduleName, imported, targetPath };
+  };
 
   for (const projection of options.projections) {
     const shadowDocPath = options.shadowDocPathByProjectPath.get(projection.path);
@@ -532,6 +602,7 @@ export function collectVueSymbols(options: CollectVueOptions): VueSymbolCollecti
       isImport: boolean,
       isTypeOnly: boolean,
       structuralOverride?: string,
+      importAlias?: VueImportAlias,
     ): void => {
       if (isInternalName(name)) {
         filteredInternal += 1;
@@ -551,6 +622,7 @@ export function collectVueSymbols(options: CollectVueOptions): VueSymbolCollecti
         isImport,
         isTypeOnly,
         structuralOverride,
+        importAlias,
         declarations,
         ordinalCounters,
       });
@@ -655,11 +727,13 @@ export function collectVueSymbols(options: CollectVueOptions): VueSymbolCollecti
             true,
             clause.isTypeOnly,
             `import:${moduleName}:default`,
+            importAliasOf(clause.name, moduleName, 'default'),
           );
         }
         const bindings = clause.namedBindings;
         if (bindings !== undefined && ts.isNamedImports(bindings)) {
           for (const element of bindings.elements) {
+            const imported = element.propertyName?.text ?? element.name.text;
             add(
               element.name,
               element.name,
@@ -669,7 +743,8 @@ export function collectVueSymbols(options: CollectVueOptions): VueSymbolCollecti
               containerLocator,
               true,
               clause.isTypeOnly || element.isTypeOnly,
-              `import:${moduleName}:${element.propertyName?.text ?? element.name.text}`,
+              `import:${moduleName}:${imported}`,
+              importAliasOf(element.name, moduleName, imported),
             );
           }
         } else if (bindings !== undefined && ts.isNamespaceImport(bindings)) {
@@ -683,6 +758,7 @@ export function collectVueSymbols(options: CollectVueOptions): VueSymbolCollecti
             true,
             clause.isTypeOnly,
             `import:${moduleName}:*`,
+            importAliasOf(bindings.name, moduleName, '*'),
           );
         }
         return;

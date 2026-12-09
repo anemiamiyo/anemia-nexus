@@ -36,6 +36,8 @@ import {
   type MappingStats,
   type PreviousIdentity,
 } from './mapping.js';
+import { computeImportAliasRedirect } from './alias.js';
+import { collectVueImportReferences } from '../graph/vue-imports.js';
 import {
   computeBuildFingerprint,
   computeRootSetHash,
@@ -130,6 +132,8 @@ export interface RootBuildResult {
   durationMs: number;
   errorCode: string | null;
   errorMessage: string | null;
+  /** Actionable next step, e.g. the environment hint for a spawn failure. */
+  errorSuggestion?: string | null;
   coverage: RootManifest['coverage'] | null;
   vue?: VueAnalysisSummary;
   degraded: string[];
@@ -687,6 +691,8 @@ async function analyzeRoot(
         });
         const collected = collectVueSymbols({
           program: shadowProgram,
+          projectRoot: options.projectRoot,
+          rootAbs,
           rootId: root.rootId,
           projections,
           shadowAbsoluteByProjectPath: shadow.shadowAbsoluteByProjectPath,
@@ -743,6 +749,7 @@ async function analyzeRoot(
   );
   const allDeclarations = [...tsDeclarations, ...vueDeclarations];
   const { assignments, collisions } = assignIdentities(allDeclarations, root.rootId, previous);
+  const alias = computeImportAliasRedirect(assignments);
   if (collisions > 0) degraded.push('hash-collisions');
   const vueDeclarationSet = new Set<DeclarationRecord>(vueDeclarations);
   const tsAssignments = assignments.filter(
@@ -772,11 +779,41 @@ async function analyzeRoot(
       assignments: vueAssignments,
       tsScipSymbolToSymbolId: currentTsMapping.scipSymbolToSymbolId,
       components: vueComponentDrafts,
+      aliasRedirect: alias.redirect,
     });
     if (vueMapping.stats.conflict > 0) degraded.push('vue-mapping-conflicts');
     if (vueMapping.stats.unmapped > 0) degraded.push('vue-unmapped');
   }
   const mapping = mergeMappings(tsMapping, vueMapping, collisions);
+  if (vueMapping !== null && vueMapping.componentSymbolByPath.size > 0) {
+    // `.vue` imports in TS/TSX files are invisible to `ts.resolveModuleName`, so
+    // the SCIP symbol pass cannot emit them; add the certain import edges here.
+    const scannedPaths = new Set(scan.files.map((file) => file.path));
+    const vueImports = collectVueImportReferences({
+      projectRoot: options.projectRoot,
+      rootAbs,
+      buildId: '',
+      program: semanticProgram,
+      compilerOptions: tsconfig.options as ts.CompilerOptions,
+      scannedPaths,
+      componentSymbolByPath: vueMapping.componentSymbolByPath,
+    });
+    if (vueImports.length > 0) {
+      const seen = new Set(
+        mapping.references.map(
+          (reference) =>
+            `${reference.sourceFile}\u0000${reference.line}\u0000${reference.col}\u0000${reference.targetSymbolId ?? ''}`,
+        ),
+      );
+      for (const reference of vueImports) {
+        const key = `${reference.sourceFile}\u0000${reference.line}\u0000${reference.col}\u0000${reference.targetSymbolId ?? ''}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        mapping.references.push(reference);
+      }
+      mapping.references.sort(compareReferences);
+    }
+  }
   const mapMs = Date.now() - mapStarted;
   const graphStarted = Date.now();
   const callerInfo =
@@ -1047,7 +1084,10 @@ async function buildRoot(input: {
     emit(options, {
       type: 'write',
       rootId: root.rootId,
-      message: `${analysis.mapping.symbols.length} symbols, ${analysis.mapping.references.length} references`,
+      // Keep the summary ("N symbols, M references") for `root-done` only: a
+      // non-TTY reporter prints every event, and duplicating the counts per
+      // root was user-visible noise.
+      message: `committing ${analysis.scan.files.length} files`,
     });
     const committed = commitBuild({
       dbPath: databasePath(projectRoot, root.rootId),
@@ -1677,6 +1717,7 @@ export async function buildWorkspace(options: BuildOptions): Promise<BuildResult
         durationMs: Date.now() - rootStarted,
         errorCode: nexus.code,
         errorMessage: nexus.reason,
+        errorSuggestion: nexus.suggestion === '' ? null : nexus.suggestion,
         coverage: null,
         degraded: coordinator.currentStages(),
         mode: plan?.mode === 'full' ? 'full' : 'incremental',

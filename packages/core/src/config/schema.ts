@@ -98,7 +98,7 @@ export const vueSchema = z.strictObject({
 });
 
 /**
- * Explicit architecture modules (docs/phase-04/00-entry-and-decisions.md 3.2).
+ * Explicit architecture modules (docs/24-implementation-status.md 24.2).
  * No directory-name inference: a file belongs to a module only when an
  * explicit include pattern matches it.
  */

@@ -296,3 +296,41 @@ describe('F07 API Surface', () => {
     }
   }, 180_000);
 });
+
+describe('nested root surface paths', () => {
+  // Regression for P0-1: symbol paths are project-relative while the export
+  // resolver produced root-relative declaration paths, so every root below the
+  // project root silently ended up with `entries=[]` and `opaque=unmapped`.
+  it('maps package exports for roots below the project root', async () => {
+    const directory = makeProject('F14-multi-root', 'f14-surface');
+    try {
+      await initProject(directory, { skipTypecheck: true });
+      const loaded = await loadConfig({ projectRoot: directory });
+      const build = await buildWorkspace({ projectRoot: directory, loadedConfig: loaded });
+      expect(build.failedRoots).toEqual([]);
+
+      const lib = readSurface(directory, 'f14-lib');
+      expect(lib.error).toBeNull();
+      expect(lib.matchesManifest).toBe(true);
+      expect(lib.surface!.entries.length).toBeGreaterThan(0);
+      expect(lib.surface!.entries.map((entry) => entry.name)).toContain('lib');
+      expect(lib.surface!.entries[0]?.entryPath).toBe('.');
+      expect(
+        lib.surface!.opaque.filter((entry) => entry.reason === 'unmapped-declaration'),
+      ).toEqual([]);
+
+      const ui = readSurface(directory, 'f14-ui');
+      expect(ui.error).toBeNull();
+      expect(ui.surface!.entries.length).toBeGreaterThan(0);
+      expect(new Set(ui.surface!.entries.map((entry) => entry.entryPath))).toEqual(
+        new Set(['.', './button']),
+      );
+      for (const entry of ui.surface!.entries) {
+        expect(entry.primaryEvidenceSource).toBe('package-exports');
+        expect(entry.symbolId).toMatch(/^s_/);
+      }
+    } finally {
+      cleanup(directory);
+    }
+  }, 240_000);
+});

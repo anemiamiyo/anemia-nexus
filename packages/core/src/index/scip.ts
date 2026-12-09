@@ -148,48 +148,73 @@ export async function runScipIndex(options: ScipRunOptions): Promise<ScipRunResu
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const startedAt = Date.now();
 
-  const run = await new Promise<{ exitCode: number; timedOut: boolean; stderr: string }>(
-    (resolve) => {
-      const child = spawn(process.execPath, args, {
-        cwd: options.projectRoot,
-        env: {
-          PATH: process.env.PATH ?? '',
-          SystemRoot: process.env.SystemRoot ?? '',
-          TEMP: process.env.TEMP ?? '',
-          TMP: process.env.TMP ?? '',
-          NO_COLOR: '1',
-        },
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
+  const run = await new Promise<{
+    exitCode: number;
+    timedOut: boolean;
+    stderr: string;
+    spawnError: { code: string; message: string } | null;
+  }>((resolve) => {
+    const child = spawn(process.execPath, args, {
+      cwd: options.projectRoot,
+      env: {
+        PATH: process.env.PATH ?? '',
+        SystemRoot: process.env.SystemRoot ?? '',
+        TEMP: process.env.TEMP ?? '',
+        TMP: process.env.TMP ?? '',
+        NO_COLOR: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stderr = '';
+    const collect = (chunk: Buffer): void => {
+      if (stderr.length >= MAX_OUTPUT_BYTES) return;
+      stderr += chunk.toString('utf8').slice(0, MAX_OUTPUT_BYTES - stderr.length);
+    };
+    child.stdout.on('data', collect);
+    child.stderr.on('data', collect);
+    let settled = false;
+    const finish = (value: {
+      exitCode: number;
+      timedOut: boolean;
+      stderr: string;
+      spawnError: { code: string; message: string } | null;
+    }): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finish({ exitCode: -1, timedOut: true, stderr, spawnError: null });
+    }, timeoutMs);
+    child.on('error', (error) => {
+      const code = (error as NodeJS.ErrnoException).code;
+      finish({
+        exitCode: -1,
+        timedOut: false,
+        stderr: `${stderr}\n${error.message}`,
+        spawnError: { code: typeof code === 'string' ? code : 'unknown', message: error.message },
       });
-      let stderr = '';
-      const collect = (chunk: Buffer): void => {
-        if (stderr.length >= MAX_OUTPUT_BYTES) return;
-        stderr += chunk.toString('utf8').slice(0, MAX_OUTPUT_BYTES - stderr.length);
-      };
-      child.stdout.on('data', collect);
-      child.stderr.on('data', collect);
-      let settled = false;
-      const finish = (value: { exitCode: number; timedOut: boolean; stderr: string }): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(value);
-      };
-      const timer = setTimeout(() => {
-        child.kill('SIGKILL');
-        finish({ exitCode: -1, timedOut: true, stderr });
-      }, timeoutMs);
-      child.on('error', (error) => {
-        finish({ exitCode: -1, timedOut: false, stderr: `${stderr}\n${error.message}` });
-      });
-      child.on('close', (code) => {
-        finish({ exitCode: code ?? -1, timedOut: false, stderr });
-      });
-    },
-  );
+    });
+    child.on('close', (code) => {
+      finish({ exitCode: code ?? -1, timedOut: false, stderr, spawnError: null });
+    });
+  });
 
   const durationMs = Date.now() - startedAt;
+  if (run.spawnError !== null) {
+    // `spawn EPERM` is an environment limit (sandbox/ACL), not a TypeScript
+    // project error; reporting it as E11 sent users to fix code that was never
+    // analysed.
+    throw nexusError('E22', 'scip-typescript could not be started', {
+      reason: `spawn failed: ${run.spawnError.message} (${run.spawnError.code})`,
+      suggestion:
+        'The environment blocked child-process creation. Grant process-spawn permission or run `nex build` outside the sandbox; this is an environment limit, not an index defect.',
+      evidence: { command: args.join(' '), spawnError: run.spawnError.code },
+    });
+  }
   if (run.timedOut) {
     throw nexusError('E11', 'scip indexing timed out', {
       reason: `scip-typescript exceeded ${timeoutMs} ms`,

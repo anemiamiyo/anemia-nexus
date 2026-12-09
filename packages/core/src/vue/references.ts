@@ -54,6 +54,11 @@ export interface MapVueSymbolsOptions {
   assignments: readonly IdentityAssignment[];
   tsScipSymbolToSymbolId: ReadonlyMap<string, string>;
   components: readonly ComponentDraft[];
+  /**
+   * Import-binding symbolId -> declaration symbolId. Template component-use
+   * edges must land on the component, not on the per-file import binding.
+   */
+  aliasRedirect?: ReadonlyMap<string, string>;
 }
 
 function utf8ColumnToUnit(lineText: string, byteColumn: number): number {
@@ -284,6 +289,11 @@ export function mapVueSymbolsAndReferences(options: MapVueSymbolsOptions): VueMa
         scipSymbol = occurrence.symbol;
         if (isLocalSymbol(occurrence.symbol)) {
           quality = 'exact';
+        } else if (declaration.isImport) {
+          // A local alias may be `import PageHeader from './PageHeader.vue'`
+          // while the SCIP descriptor is `default`; the anchor already matched
+          // exactly, so the name difference is the alias, not a conflict.
+          quality = 'exact';
         } else {
           const descriptor = vueDescriptorName(occurrence.symbol);
           if (descriptor === declaration.name) quality = 'exact';
@@ -440,7 +450,11 @@ export function mapVueSymbolsAndReferences(options: MapVueSymbolsOptions): VueMa
         : (symbolKeyToSymbolId.get(occurrence.symbol) ??
           options.tsScipSymbolToSymbolId.get(occurrence.symbol));
       const inTemplate = isInsideTemplate(projection, sourceOffset);
-      let symbolId = symbolIdFromEngine;
+      const redirected =
+        symbolIdFromEngine === undefined
+          ? undefined
+          : options.aliasRedirect?.get(symbolIdFromEngine);
+      let symbolId = redirected ?? symbolIdFromEngine;
       let usedPropFallback = false;
       if (symbolId === undefined && inTemplate) {
         // Volar lowers defaulted props through a generated `__VLS_defaults`

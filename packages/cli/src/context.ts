@@ -144,9 +144,33 @@ function loadConfigSync(projectRoot: string): OutputFormat | null {
   }
 }
 
-export function createContext(options: RawGlobalOptions): CliContext {
+/**
+ * Walk up from `cwd` until a Nexus project (`.nexus/nexus.config.json` or a
+ * committed `.nexus/workspace.json`) is found. Without this, running a command
+ * from `packages/ui` in a monorepo reported "uninitialized" and `activeRoot`
+ * stayed unknown (docs/05-data-model.md 5.9 root routing depends on cwd).
+ */
+export function findProjectRoot(cwd: string): string {
+  const start = path.resolve(cwd);
+  let current = start;
+  for (;;) {
+    if (
+      fs.existsSync(path.join(current, '.nexus', 'nexus.config.json')) ||
+      fs.existsSync(path.join(current, '.nexus', 'workspace.json'))
+    ) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return start;
+    current = parent;
+  }
+}
+
+export function createContext(options: RawGlobalOptions, commandName?: string): CliContext {
   const cwd = process.cwd();
-  const projectRoot = path.resolve(cwd);
+  // `init` always targets the directory the user is standing in; every other
+  // command discovers the enclosing project so sub-directory invocations work.
+  const projectRoot = commandName === 'init' ? path.resolve(cwd) : findProjectRoot(cwd);
   const isTTY = process.stdout.isTTY === true;
   if (options.root !== undefined && options.roots !== undefined) {
     throw nexusError('E00', '--root and --roots are mutually exclusive', {

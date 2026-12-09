@@ -121,6 +121,10 @@ export async function runDoctorRepair(options: DoctorRepairOptions): Promise<Rep
   //    before recovery opens their (possibly corrupt) index databases.
   let expected: RootCandidate[] = [];
   let loadedConfig: Awaited<ReturnType<typeof loadConfig>> | null = null;
+  // Root resolution can fail (E15 ambiguous root set, unknown root ids). When it
+  // does, `expected` is empty and rebuilding workspace.json from it would erase
+  // the real root set — so workspace repair must be skipped, not guessed.
+  let rootsResolved = false;
   try {
     loadedConfig = await loadConfig({
       projectRoot,
@@ -135,9 +139,17 @@ export async function runDoctorRepair(options: DoctorRepairOptions): Promise<Rep
     } else {
       const discovery = discoverRoots({ projectRoot });
       const selected = new Set(loadedConfig.config.workspaces.roots);
+      // An empty `workspaces.roots` is ambiguous for a multi-root workspace;
+      // `discoverRoots` already surfaces E15 and it must not be swallowed.
+      if (selected.size === 0 && discovery.candidates.filter((root) => root.indexable).length > 1) {
+        throw new Error(
+          'multiple roots require an explicit selection; set workspaces.roots before repairing',
+        );
+      }
       expected = discovery.candidates.filter(
         (candidate) => selected.size === 0 || selected.has(candidate.rootId),
       );
+      rootsResolved = true;
     }
   } catch (error) {
     actions.push({
@@ -174,6 +186,15 @@ export async function runDoctorRepair(options: DoctorRepairOptions): Promise<Rep
       id: 'workspace',
       status: 'skipped',
       detail: 'configuration is missing; workspace.json cannot be rebuilt',
+    });
+  } else if (!rootsResolved || expected.length === 0) {
+    // Never rewrite workspace.json from an unresolved root set: that is how
+    // `roots: []` used to be persisted over a healthy workspace.
+    actions.push({
+      id: 'workspace',
+      status: 'failed',
+      detail:
+        'root set could not be resolved; workspace.json is left untouched (run `nex status --roots all` and fix workspaces.roots)',
     });
   } else {
     try {

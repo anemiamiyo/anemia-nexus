@@ -2,7 +2,7 @@
 
 **把“这次改动会影响谁”变成能核对的事实**：一个面向 TypeScript / Vue 仓库的确定性索引、变更审计与 API 治理工具。
 
-> **版本 0.1.0（预览版，不是正式版）**。包仍是 `private`，发布流程未启用；接口和输出可能继续调整。项目用 Node.js ≥ 22.16.0，默认离线，除 `.nexus/` 外不写项目文件。
+> **版本 0.1.0（预览版，不是正式版）**。包仍是 `private`，发布流程未启用；接口和输出可能继续调整。0.1.1 修订中，变更见 [`CHANGELOG.md`](CHANGELOG.md)。项目用 Node.js ≥ 22.16.0，默认离线，除 `.nexus/` 外不写项目文件。
 
 ---
 
@@ -123,7 +123,7 @@ nex search trim --path "src/utils/**" --type fn
 - 支持 TypeScript、TSX、Vue 3 SFC、JSON 与常见配置文件；CSS/SCSS/Less 只做文件级依赖，不做选择器。
 - 不做 IDE、不做 LSP、不做运行时探针、不做代码生成或自动修复。
 - “零漏报”只适用于 `certain` 关系，且只在覆盖完整、分析成功的文件上成立；**“未发现引用”不等于“确认不存在引用”**。
-- 增量粒度是 root，不是文件；10k 行夹具上单文件增量仍超过 2s 目标，查询 p95 也超过 30ms 目标（详见 [`docs/phase-06/03-implementation-report.md`](docs/phase-06/03-implementation-report.md)）。
+- 增量粒度是 root，不是文件；10k 行夹具上单文件增量仍超过 2s 目标，查询 p95 也超过 30ms 目标（详见 [`docs/24-implementation-status.md`](docs/24-implementation-status.md)）。
 - 50k/300k/1M 行档未验证，不把 10k 的结果外推。
 - 4 个 workspace 包仍为 `private: true`，`0.1.0` 不是稳定发布版。
 
@@ -154,8 +154,8 @@ node packages/cli/dist/main.js status --format pretty
 - [`docs/15-output-contract.md`](docs/15-output-contract.md)：输出契约、pretty 层、颜色与进度。
 - [`docs/07-code-search.md`](docs/07-code-search.md)：检索能力。
 - [`docs/14-agent-integration.md`](docs/14-agent-integration.md)：MCP 工具与 Agent 接入纪律。
-- [`docs/phase-07/03-implementation-report.md`](docs/phase-07/03-implementation-report.md)：最近阶段的实现与验证记录。
-- [`CHANGELOG.md`](CHANGELOG.md)：0.1.0 变更摘要。
+- [`docs/24-implementation-status.md`](docs/24-implementation-status.md)：实现状态、性能摘要与已知限制。
+- [`CHANGELOG.md`](CHANGELOG.md)：0.1.0 / 0.1.1 变更摘要。
 
 ## 许可
 

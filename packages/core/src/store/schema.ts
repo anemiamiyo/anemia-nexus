@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS files (
   size_bytes INTEGER NOT NULL,
   status TEXT NOT NULL,
   is_generated INTEGER NOT NULL DEFAULT 0,
-  /** Architecture module from explicit config (docs/phase-04/00-entry-and-decisions.md 3.2). */
+  /** Architecture module from explicit config (docs/24-implementation-status.md 24.2). */
   owner_module TEXT,
   UNIQUE (build_id, path)
 ) STRICT;

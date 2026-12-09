@@ -30,7 +30,7 @@ v1.24 对本章做了结构性重排（P2-01/P2-02），并修复 v1.23 中参�
 | | `nex verify` | 受授权白名单的检查命令编排 | 执行用户授权命令 |
 | 接入 | `nex print <asset>` | 打印 mcp-config / agents / skill 片段 | 只读（**永不写文件**） |
 | | `nex mcp` | 启动 MCP 服务（`--watch` / `--read-only` / `--auto-bootstrap`） | 写 `.nexus/`（非 read-only） |
-| 测试 | `nex test` | 运行夹具与一致性测试 | 写临时目录 |
+| 测试 | `nex test`（0.1.x 未提供，固定返回 E24） | 运行夹具与一致性测试 | 尚未实现，不写任何文件 |
 
 兼容别名（保留，不推荐新使用）：`nex query` → `nex search`；`nex mcp-config` → `nex print mcp-config`；`nex agents` → `nex print agents`；`nex skill` → `nex print skill`。别名在 `--help` 中不出现在主列表，仅在"兼容"附注中列出。
 
@@ -71,25 +71,26 @@ v1.24 对本章做了结构性重排（P2-01/P2-02），并修复 v1.23 中参�
 
 | 命令 | 专有参数 |
 |---|---|
-| `init` | `--roots <sel>`、`--write-config`、`--force`（覆盖已有配置，需 `--yes`） |
+| `init` | `--roots <sel>`、`--write-config`、`--force`（覆盖已有配置，需 `--yes`）、`--no-typecheck`（跳过独立 tsc 校验，不推荐） |
 | `build` | `--serial`、`--rebuild`、`--budget-mb <n>`（单 root 上限） |
-| `update` | `--rebuild-affected`、`--files <glob>` |
-| `status` | `--roots <sel>`、`--json-schema`（打印输出 Schema） |
+| `update` | `--rebuild-affected`、`--files <glob>`、`--serial`、`--budget-mb <n>` |
+| `status` | `--roots <sel>`、`--json-schema`（打印输出 Schema；0.1.1 起提供） |
 | `doctor` | `--schema`、`--mcp`、`--dump-vue-map <file>`、`--repair`（需 `--yes`） |
 | `symbol` | `--history`、`--expand` |
 | `references` | `--no-template`、`--depth <n>`、`--include-heuristic` |
-| `deps` | `--reverse`、`--type <style\|module\|file>` |
-| `impact` | `--symbol <name>`、`--depth <n>` |
+| `deps` | `--reverse`、`--type <style\|module\|file\|call>` |
+| `impact` | `--symbol <name>`、`--depth <n>`、`--no-template` |
 | `search` | `--type <kind>`、`--path <prefix\|glob>`、`--public` / `--internal` |
-| `context` | `--task <text>`、`--context-lines <n>` |
+| `context` | `--task <text>`、`--symbol <name>`、`--depth <n>`、`--context-lines <n>` |
 | `api-diff` | `--base <ref\|file>`、`--fail-on <breaking\|additive\|ambiguous>` |
 | `similar` | `--top <n>`、`--scope <public\|all>` |
-| `audit-duplicates` | `--threshold <0..1>` |
-| `preflight` / `postflight` | `--base <ref>`、`--fail-on <...>`、`--report <md\|json>` |
-| `verify` | `--only <ids>`、`--dry-run` |
+| `audit-duplicates` | `--threshold <0..1>`、`--scope <public\|all>` |
+| `preflight` | `--task <text>`、`--symbol <name>`、`--base <ref>`、`--fail-on <...>`、`--report <md\|json>`、`--depth <n>` |
+| `postflight` | `--base <ref>`、`--fail-on <breaking\|additive\|ambiguous\|warning\|none>`、`--report <md\|json>`、`--only <ids>` |
+| `verify` | `--only <ids>`、`--dry-run`、`--purpose <text>` |
 | `print` | `<asset>`（必填，三选一）、`--client <dsh\|claude\|cursor>`（仅 mcp-config） |
 | `mcp` | `--watch`、`--read-only`、`--auto-bootstrap`、`--project <path>`（MCP 客户端从任意 cwd 拉起时指定项目根） |
-| `test` | `--fixtures <dir>`、`--project <name>`、`--scale <n>` |
+| `test` | 未实现；设计参数为 `--fixtures <dir>`、`--project <name>`、`--scale <n>` |
 
 ## 11.4 格式与优先级
 
@@ -115,7 +116,7 @@ v1.24 对本章做了结构性重排（P2-01/P2-02），并修复 v1.23 中参�
 
 | 场景 | TTY 行为 | 非 TTY 行为 |
 |---|---|---|
-| `init` 根选择 | 列表 + 选择 | 必须 `--roots`，否则 E15 |
+| `init` 根选择 | 列表 + 选择 | 必须 `--roots`，否则 E00（用法错误，退出 64）；根集合歧义仍报 E15 |
 | `init` 写配置 | 一次确认 | 必须 `--write-config` + `--yes`，否则只打印 |
 | `doctor --repair` | 确认后执行 | 必须 `--yes` |
 | `api-snapshot` 覆盖 | 确认后覆盖 | 必须 `--yes` |
@@ -145,4 +146,10 @@ nex search trim --path "src/utils/**" --type fn
 **颜色**：`--color auto` 在 TTY 且未设置 `NO_COLOR` 时启用；`--color always` **显式覆盖** `NO_COLOR`，用于终端或包装器全局设置 `NO_COLOR` 的场景；`--color never` / `--no-color` 关闭。`pretty` 使用语义色区分路径、位置、符号、关系等级、置信度、状态、风险与错误；颜色不承载唯一信息。
 
 **进度**：`build` / `update` 在 `stderr` 为 TTY 时显示单行刷新进度条（stage 比例 + 已用时间 + 当前阶段信息），`root-done` / `root-failed` / `workspace-done` 收尾换行；`--quiet` 或非 TTY 时退化为有限阶段行，不刷屏。
+
+## 0.1.1 实现补充：输出 Schema 与命令参数
+
+- `nex status --json-schema` 自 0.1.1 起提供：输出带 `$id` 的版本化 JSON Schema（`status-v1.json`），描述 `status --format json` 的 envelope 与新增字段；不再返回 E24。
+- `nex test` 仍未提供，固定返回 E24。
+- 11.3 的参数表已按 0.1.1 的实际 `--help` 校正；新增参数（`init --no-typecheck`、`update --serial/--budget-mb`、`impact --no-template`、`context --symbol/--depth`、`audit-duplicates --scope`、`preflight --symbol/--depth`、`postflight --only`、`verify --purpose`）以实现为准。
 

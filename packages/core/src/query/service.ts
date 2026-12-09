@@ -15,6 +15,7 @@ import { nexusError } from '../errors.js';
 import { loadConfig, type LoadedConfig } from '../config/load.js';
 import { statusReport, type RootStatus, type StatusReport, type WarningItem } from '../status.js';
 import { resolveQueryScope, type ScopeSelection } from './routing.js';
+import { compareSymbolPosition, importAliasKeyOf, selectSymbolMatch } from './symbol-select.js';
 import { databasePath, manifestPath, readManifest } from '../store/manifest.js';
 import { recoverWorkspace, needsRecovery } from '../store/recovery.js';
 import {
@@ -327,7 +328,8 @@ function resolveSymbol(store: ReadStore, identifier: string): SymbolRecord {
       evidence: { covered: true },
     });
   }
-  if (matches.length > 1) {
+  const selected = selectSymbolMatch(matches);
+  if (selected === null) {
     throw nexusError('E04', 'symbol name is ambiguous', {
       reason: `${matches.length} symbols match ${identifier}`,
       suggestion: 'Pass a symbolId or a fully qualified nameChain.',
@@ -341,7 +343,7 @@ function resolveSymbol(store: ReadStore, identifier: string): SymbolRecord {
       },
     });
   }
-  return matches[0] as SymbolRecord;
+  return selected;
 }
 
 function reasonFor(reference: ReferenceRecord, target: SymbolRecord): string {
@@ -706,9 +708,17 @@ export async function querySearch(
         if (!matchPathFilter(symbol.path, query.pathFilter)) return;
         const score = scoreSymbol(symbol, query.term);
         if (score === null) return;
-        const existing = scored.get(symbol.symbolId);
-        if (existing === undefined || existing.score < score.score) {
-          scored.set(symbol.symbolId, { symbol, score: score.score, match: score.match });
+        // Duplicate import bindings of one external target are one result, not
+        // one `#hash` row per importing file (docs/05-data-model.md 5.9).
+        const aliasKey = importAliasKeyOf(symbol);
+        const key = aliasKey === null ? symbol.symbolId : `import:${aliasKey}`;
+        const existing = scored.get(key);
+        if (
+          existing === undefined ||
+          existing.score < score.score ||
+          (existing.score === score.score && compareSymbolPosition(symbol, existing.symbol) < 0)
+        ) {
+          scored.set(key, { symbol, score: score.score, match: score.match });
         }
       };
 
@@ -735,7 +745,20 @@ export async function querySearch(
         }
       }
 
-      const ranked = sortSymbolMatches([...scored.values()]).slice(0, symbolLimit);
+      const rankedAll = sortSymbolMatches([...scored.values()]);
+      // When a real declaration and its import binding share a name inside one
+      // root, only the declaration is a useful search hit.
+      const declaredNames = new Set(
+        rankedAll
+          .filter((entry) => importAliasKeyOf(entry.symbol) === null)
+          .map((entry) => entry.symbol.name),
+      );
+      const ranked = rankedAll
+        .filter(
+          (entry) =>
+            importAliasKeyOf(entry.symbol) === null || !declaredNames.has(entry.symbol.name),
+        )
+        .slice(0, symbolLimit);
       const lookup = loadSurfaceLookup(options.projectRoot, root.rootId, context);
       const items = ranked.map((entry) =>
         toSymbolItem(store, root.rootId, entry.symbol, false, lookup),

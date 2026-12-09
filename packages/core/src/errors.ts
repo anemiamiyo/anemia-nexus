@@ -115,8 +115,38 @@ export function isNexusError(value: unknown): value is NexusError {
   return value instanceof NexusError;
 }
 
+const SPAWN_CODES = new Set(['EPERM', 'EACCES', 'ENOENT', 'ENOEXEC', 'UNKNOWN']);
+
+function spawnFailureOf(error: unknown): { code: string; command: string | null } | null {
+  if (typeof error !== 'object' || error === null) return null;
+  const record = error as { code?: unknown; syscall?: unknown; path?: unknown; message?: unknown };
+  const code = typeof record.code === 'string' ? record.code : '';
+  const syscall = typeof record.syscall === 'string' ? record.syscall : '';
+  if (syscall.startsWith('spawn') || (code !== '' && SPAWN_CODES.has(code) && syscall === '')) {
+    const command = typeof record.path === 'string' ? record.path : null;
+    return { code: code === '' ? 'unknown' : code, command };
+  }
+  if (typeof record.message === 'string' && /spawn .*(EPERM|EACCES|ENOENT)/.test(record.message)) {
+    return { code: 'EPERM', command: null };
+  }
+  return null;
+}
+
 export function mapUnknownError(error: unknown): NexusError {
   if (isNexusError(error)) return error;
+  const spawn = spawnFailureOf(error);
+  if (spawn !== null) {
+    return new NexusError('E22', 'required child process could not be started', {
+      reason:
+        spawn.command === null
+          ? `child process creation was blocked (${spawn.code})`
+          : `spawn ${spawn.command} failed with ${spawn.code}`,
+      suggestion:
+        'nexus starts `scip-typescript`, `git` and `tsc` as child processes for build/postflight. The environment blocked process creation (sandbox/ACL/EPERM); grant process-spawn permission or run the command outside the sandbox. This is an environment limit, not an index defect.',
+      evidence: { spawnError: spawn.code, command: spawn.command },
+      cause: error,
+    });
+  }
   if (error instanceof Error) {
     return new NexusError('E23', 'internal error', {
       reason: error.message,

@@ -191,14 +191,30 @@ export function buildSurface(input: BuildSurfaceInput): SurfaceRootSnapshot {
   const packageName = packageExports.packageName ?? input.packageName;
   const components = new Map(input.components.map((component) => [component.symbolId, component]));
 
+  // Symbol paths are project-relative (`packages/lib/src/index.ts`), while the
+  // export resolver resolves declarations against `rootAbs` and therefore emits
+  // root-relative paths (`src/index.ts`). Match both sides in root-relative
+  // space, otherwise a nested root (`rootPath !== '.'`) can never map a single
+  // export and its whole public surface silently collapses to `entries=[]`.
+  const rootPrefix =
+    input.rootPath === '.' || input.rootPath === ''
+      ? ''
+      : `${input.rootPath.replace(/^\.\//, '').replace(/\/+$/, '')}/`;
+  const rootRelativePath = (value: string): string => {
+    const normalized = value.replaceAll('\\', '/').replace(/^\.\//, '');
+    return rootPrefix !== '' && normalized.startsWith(rootPrefix)
+      ? normalized.slice(rootPrefix.length)
+      : normalized;
+  };
+
   const byPosition = new Map<string, SymbolRecord[]>();
   const byPathName = new Map<string, SymbolRecord[]>();
   for (const symbol of input.symbols) {
-    const position = `${symbol.path}\u0000${symbol.nameLine}\u0000${symbol.nameCol}`;
+    const position = `${rootRelativePath(symbol.path)}\u0000${symbol.nameLine}\u0000${symbol.nameCol}`;
     const positionList = byPosition.get(position) ?? [];
     positionList.push(symbol);
     byPosition.set(position, positionList);
-    const name = `${symbol.path}\u0000${symbol.name}`;
+    const name = `${rootRelativePath(symbol.path)}\u0000${symbol.name}`;
     const nameList = byPathName.get(name) ?? [];
     nameList.push(symbol);
     byPathName.set(name, nameList);

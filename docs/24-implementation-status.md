@@ -1,0 +1,82 @@
+<!-- 性质：实现状态与已知限制记录。不是架构规范，不改写 v1.24 冻结正文；与规范冲突时以对应章节为准。 -->
+
+# 24. 实现状态与已知限制
+
+本文件接替原先按阶段拆分的 `phase-00/` … `phase-07/` 材料，集中记录：阶段结论、落地时作出的实现裁定、当前已知限制与验证证据。技术契约仍以第 1–23 章与附录为准。
+
+> **历史材料去向**：各阶段的范围裁定、任务清单、编码前门槛与逐项实施报告已从工作区移除；完整原文保留在 git 提交 `4367aa6` 及更早版本中，可用 `git show 4367aa6:docs/phase-06/03-implementation-report.md` 取回。阶段文档属于过程证据，不属于产品规范。
+
+## 24.1 阶段结论
+
+Phase 00–07 已完成；产品以 **0.1.0 预览版**交付（4 个 workspace 包仍为 `private`）。0.1.1 为修订中版本，变更见 `CHANGELOG.md`。
+
+| 阶段 | 范围 | 结论 | 关键证据 |
+|---|---|---|---|
+| 00 | 可行性验证与定位校验 | **pass-with-limits** | G1–G10 + MCP 探针 11/11 退出 0；SCIP↔TS 声明映射 43/43 exact、`falseMatchCount = 0`；G2/G5/G7/G8/G9/G10 带限制 |
+| 01 | CLI 骨架与 TS 索引 | **pass-with-limits（已接受）** | 52 项测试；F01/F10 与 tsserver 全量对照 0 差异；F17 安全用例；多 root 查询、`status --json-schema`、SCIP 峰值 RSS 延后 |
+| 02 | Vue 语义与引用查询 | **pass** | V1–V4/V6 全过；F05 用户符号集合一致；四类模板边；`propsCoverage` 正常输出 |
+| 03 | API Surface 与基线 | **pass** | F07 33 条 public 均带 `primaryEvidenceSource` + `exportKind`；四级差分与 golden 一致；schema 升 v2/v3 前完成边算边写 |
+| 04 | 关系图与架构分析 | **pass** | 79 项测试；文件/模块依赖、静态调用、S1 样式链、跨 root 边界与盲区清单 |
+| 05 | 影响分析与审计 | **pass** | 94 项测试；impact / preflight / postflight / verify、5.9 根路由、0/1/2/64/70 退出码 |
+| 06 | 增量、性能与一致性 | **pass-with-limits（已接受）** | 增量=全量十项等价；F16 七注入点恢复；五态状态机；P3/P6 性能 `target-miss` |
+| 07 | 复用性、MCP 与交付 | **pass-with-limits** | similar / audit-duplicates / context、MCP 8 工具、`print`、`doctor --repair`、动态内存预算；`docs/release/0.0.0.md` 12 项发布验证通过 |
+
+## 24.2 落地时确定的实现裁定
+
+以下裁定已在实现中生效；跨章节口径以 `00-revision-notes.md` 的 v1.25 行为准。
+
+1. **运行环境**：最低 Node.js `22.16.0`，开发机验证过 22.16.0 与 24.22.x；`engines` 不因开发机升级而提高。
+2. **分析器版本**：固定 `@sourcegraph/scip-typescript@0.4.0`。升级 0.6.x 需单独评审 TS 6 / Node ≥22.23.4 兼容性。
+3. **存储**：只用内置 `node:sqlite`，当前 `SCHEMA_VERSION = 4`；旧版本库由 `ensureSchema` 报 E06，不自动迁移。
+4. **增量粒度**：root 级保守重建，不做文件级 AST 复用；`update` 只重建受影响 root。
+5. **内存预算**：由 `process.availableMemory()` / `constrainedMemory()` 动态计算（缺省取可用内存一半，下限 128 MB）；显式 `resources.maxMemoryMB` 仍生效，旧配置的 900 不被强制改写。
+6. **架构模块**：仅由配置 `architecture.modules[]` 的显式 `include` 模式声明，附 `allow` 规则；不从目录名推断。
+7. **Surface 路径**：符号路径与导出声明的声明路径统一按 root-relative 匹配；嵌套 root 不再恒为空。
+8. **`.vue` 导入**：进入依赖图（`analysisEngine = vue-script`，`certain`）；模板 `component-use` 指向组件符号；导入绑定按 `module + imported` 归并（8.4）。
+9. **Agent 通道**：Agent 只走 MCP 8 工具；CLI 只服务人类与 CI（14.0）。MCP 错误返回 `isError: true` 不 throw，format 仅 `lines` / `json`。
+10. **错误结构**：机器层错误字段位于顶层（`code` / `category` / `reason` / `file` / `suggestion` / `evidence` / `coverage`）；不再使用旧 `{ error: { ... } }` 包装。
+
+## 24.3 性能实测摘要
+
+`tools/perf/run.mjs`，1k / 5k / 10k 行生成项目，3 次取中位；峰值 RSS 为构建 CLI 进程采样（不含 SCIP 子进程）。完整数据见 `docs/release/0.0.0.md` 与 git 历史中的 Phase 06/07 报告。
+
+| 场景 | 10k 行 | 目标 | 结论 |
+|---|---|---|---|
+| P1 冷启动全量 | 约 4.08 s | ≤ 20 s（5 万行档参照） | pass |
+| P3 单文件增量 | 约 5.25 s | ≤ 2 s | **target-miss**（root 级重建） |
+| P4 20 文件增量 | 约 5.29 s | ≤ 8 s | pass |
+| P6 查询 p95 | 约 48 ms | ≤ 30 ms | **target-miss** |
+| P7 MCP p95 | 约 91.9 ms | 无 16.2.2 目标值 | 仅记录 |
+| P8 崩溃恢复 | 约 11 ms | ≤ 5 s | pass |
+
+10k 行峰值 RSS 约 228 MB，SQLite 约 12 MB；50k / 300k / 1M 行档未验证，不外推。
+
+## 24.4 当前已知限制
+
+1. **文件级增量未实现**：单文件改动会重建整个 root，P3 因此超 2 s；不得把 root 级重建表述为文件级增量。
+2. **10k 档查询 p95 超 30 ms 目标**：查询期需要读取状态与覆盖信息，未做跨调用缓存。
+3. **多 root 默认串行**：`resources.concurrency` 默认 1；调度器计算并发位但不启动并行子进程。
+4. **大仓库未验证**：只测到 10k 行；50k / 300k / 1M 行档没有实测记录，不能外推。
+5. **Vue 调用图未实现**：静态调用边只覆盖 TS/TSX；Vue `<script>` 与模板表达式不产调用边，避免伪造。
+6. **样式能力是文件级**：只做 CSS/SCSS/Less 文件依赖与字面量路径解析，不做选择器、类名消费方或完整 Sass 语义；实现使用有限扫描器，未引入 postcss-scss / postcss-less。
+7. **查询期新鲜度有 stat 快路径**：path/size/mtime 未变时跳过内容哈希；若外部工具保留 size 与 mtime 改写内容，可能暂时误判 `fresh`，直到下一次 `update` / `build`。
+8. **MCP 边界**：`refresh` 只增量，超过 200 文件、全局重建或持锁时拒绝并提示走 CLI；`--read-only` 只注册 7 个工具；watch 依赖平台递归监听，事件只作信号，不承诺零丢事件。
+9. **`nex test` 未提供**：固定返回 E24；`status --json-schema` 自 0.1.1 起可用。
+10. **发布状态**：4 个包仍为 `private: true`，没有 changesets 正式发布；`npm pack` 验证只证明可安装性，第 5 项为首次发布自洽检查，不是跨版本比较。
+11. **Surface 首次基线**：仓库没有已发布旧版本时，`api-snapshot` 只能建立自洽基线，不构成跨版本兼容结论。
+12. **`doctor --repair` 的保守性**：只修 `.nexus/` 派生数据；损坏的 committed DB 保留供检查，需人工删除后重建。
+13. **第三方分析器复用少于设计表**：未引入 dependency-cruiser、Knip、API Extractor；依赖/调用图、Surface 与重复检测均为自研索引与规则实现（第 3 章「实现注记」）。
+
+## 24.5 可复核入口
+
+| 内容 | 位置 |
+|---|---|
+| 变更摘要 | `CHANGELOG.md` |
+| 发布验证（12 项） | `docs/release/0.0.0.md` |
+| 0.1.0 预览版说明 | `docs/release/0.1.0-preview.md` |
+| 架构与契约 | `docs/01`–`docs/23`、`appendix-a-d.md` |
+| Node API 最低版本 | `docs/runtime-api.md` |
+| 测试与性能命令 | `npm test`、`npm run typecheck`、`npm run gate:incremental`、`npm run perf` |
+| 历史阶段原文 | git 提交 `4367aa6` 及更早版本中的 `docs/phase-00/` … `docs/phase-07/` |
+
+维护规则：行为变化先更新 `CHANGELOG.md`；已知限制变化同步更新本文件；涉及架构、数据模型、公开接口或验收口径的变更仍须按 `20-prohibitions.md` 20.6 走规范评审，不能只改本文件。

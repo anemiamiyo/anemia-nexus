@@ -180,6 +180,16 @@ function statusLines(data: Row, s: Style = PLAIN): string[] {
         `  ${s.label('staleReason')} ${root.staleReason.map((entry) => s.warn(String(entry))).join(', ')}`,
       );
     }
+    const surfaceWarnings = Array.isArray(root.surfaceWarnings)
+      ? root.surfaceWarnings.map((entry) => String(entry))
+      : [];
+    if (surfaceWarnings.length > 0 || Number(root.surfaceOpaque ?? 0) > 0) {
+      lines.push(
+        `  ${s.label('surfaceWarnings')} ${s.warn(
+          `${surfaceWarnings.length}${Number(root.surfaceOpaque ?? 0) > 0 ? `, opaque=${Number(root.surfaceOpaque)}` : ''}${surfaceWarnings.length > 0 ? `: ${surfaceWarnings[0]}` : ''}`,
+        )}`,
+      );
+    }
     const vue = asRecord(root.vue);
     if (vue !== null) {
       lines.push(
@@ -318,6 +328,9 @@ function buildLines(data: Row, s: Style = PLAIN): string[] {
       lines.push(
         `${s.label('root')} ${s.bold(str(root.rootId))}  ${s.error('failed')}  ${s.label('code')}=${s.error(str(root.errorCode, 'E23'))}  ${s.dim(str(root.errorMessage))}`,
       );
+      if (root.errorSuggestion !== undefined && root.errorSuggestion !== null) {
+        lines.push(`  ${s.label('suggestion')} ${s.dim(str(root.errorSuggestion))}`);
+      }
     }
   }
   const failed = Array.isArray(data.failedRoots) ? data.failedRoots : [];
@@ -341,6 +354,9 @@ function updateLines(data: Row, s: Style = PLAIN): string[] {
       lines.push(
         `${s.label('root')} ${s.bold(str(root.rootId))}  ${s.error('failed')}  ${s.label('code')}=${s.error(str(root.errorCode, 'E23'))}  ${s.dim(str(root.errorMessage))}`,
       );
+      if (root.errorSuggestion !== undefined && root.errorSuggestion !== null) {
+        lines.push(`  ${s.label('suggestion')} ${s.dim(str(root.errorSuggestion))}`);
+      }
     }
   }
   const failed = Array.isArray(data.failedRoots) ? data.failedRoots : [];

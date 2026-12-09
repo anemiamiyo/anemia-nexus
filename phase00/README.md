@@ -25,11 +25,11 @@
 ```bash
 npm run phase00          # 全部 11 项
 node phase00/g1-g3/run-g1.mjs
-# ...其余单项见 docs/phase-00/02-validation-report.md
+# ...其余单项见 docs/24-implementation-status.md
 ```
 
 多数验证需要 Node 子进程权限（npm、SCIP、vue-tsc、git、MCP、受限配置），在受限沙箱中需一次性放宽。
 
 ## 结论
 
-见 `docs/phase-00/02-validation-report.md`：11/11 通过，其中 G2/G5/G7/G8/G9/G10 为 `pass-with-limit`，限制均已记录。**Phase 01 未启动。**
+结论与限制见 `docs/24-implementation-status.md`：Phase 00 共 11 项、11/11 退出码 0，其中 G2/G5/G7/G8/G9/G10 为 `pass-with-limit`。本目录仅为验证原型，不是产品实现。

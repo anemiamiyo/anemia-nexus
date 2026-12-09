@@ -19,6 +19,7 @@ import {
   querySymbol,
   queryDependencies,
   statusReport,
+  statusJsonSchema,
   analyzeImpact,
   impactData,
   runPreflight,
@@ -41,6 +42,7 @@ import {
   autoColor,
   BOOLEAN_FLAGS,
   createContext,
+  findProjectRoot,
   type CliContext,
   type OutputFormat,
 } from './context.js';
@@ -101,7 +103,7 @@ function reportError(error: unknown, format: OutputFormat, color = autoColor()):
 async function execute(command: Command, handler: ActionHandler): Promise<void> {
   let context: CliContext;
   try {
-    context = createContext(command.optsWithGlobals());
+    context = createContext(command.optsWithGlobals(), command.name());
   } catch (error) {
     process.exitCode = reportError(error, fallbackFormat());
     return;
@@ -387,6 +389,17 @@ export function buildProgram(): Command {
         nonInteractive: context.nonInteractive || process.stdin.isTTY !== true,
         skipTypecheck: opts.typecheck === false,
       });
+      // Guard against the nested `.nexus/` trap: if an enclosing project already
+      // exists, tell the user instead of silently initialising a second one.
+      const enclosing = findProjectRoot(context.cwd);
+      const nestedNotes =
+        enclosing !== context.projectRoot &&
+        fs.existsSync(path.join(enclosing, '.nexus', 'nexus.config.json'))
+          ? [
+              `an existing Nexus project was found at ${enclosing}; running init here creates a nested workspace (run \`nex status\` from there instead)`,
+            ]
+          : [];
+      const messages = [...result.messages, ...nestedNotes];
       return {
         data: {
           command: 'init',
@@ -395,7 +408,7 @@ export function buildProgram(): Command {
           existingConfig: result.existingConfig,
           selected: result.selected,
           candidates: result.candidates,
-          messages: result.messages,
+          messages,
           counts: emptyCounts(result.candidates.length),
           coverage: emptyCoverage(),
           truncated: false,
@@ -403,7 +416,7 @@ export function buildProgram(): Command {
           staleness: 'uninitialized',
           buildFingerprint: null,
           degraded: [],
-          notes: result.messages,
+          notes: messages,
           guidance: result.written
             ? ['nex build', 'nex status']
             : ['nex init --roots all --write-config --yes'],
@@ -603,18 +616,15 @@ export function buildProgram(): Command {
       .command('status')
       .description('index state, coverage, capabilities (never fails)')
       .helpGroup('Lifecycle')
-      .option('--json-schema', 'print the status output schema (not provided)'),
+      .option('--json-schema', 'print the versioned status output JSON Schema'),
     ['nex status', 'nex status --format json'],
   );
   status.action(async (_options, command: Command) => {
     await execute(command, async (context) => {
       const opts = command.optsWithGlobals() as Record<string, unknown>;
       if (opts.jsonSchema === true) {
-        throw nexusError('E24', 'status output schema is not provided', {
-          reason: 'the versioned status JSON Schema is not part of the 0.1.0 deliverable',
-          suggestion:
-            'Use `nex status --format json` for the current shape, or `nex doctor --schema` for the configuration schema.',
-        });
+        writeStdout(JSON.stringify(statusJsonSchema(), null, 2));
+        return { data: {}, exitCode: 0, skipRender: true };
       }
       const report = await statusReport({
         projectRoot: context.projectRoot,
@@ -1661,8 +1671,20 @@ Other commands return E24 "not provided"; they never return fake data.
 `,
   );
 
-  program.exitOverride();
+  applyCommandOverrides(program);
   return program;
+}
+
+/**
+ * `program.exitOverride()` only covers the root command; a subcommand that hits
+ * a usage error otherwise calls `process.exit(1)` directly, which bypassed the
+ * documented exit code 64. Apply the override (and suppress commander's own
+ * stderr copy, since `reportError` renders the canonical error) to every node.
+ */
+function applyCommandOverrides(command: Command): void {
+  command.exitOverride();
+  command.configureOutput({ writeErr: () => {} });
+  for (const child of command.commands) applyCommandOverrides(child);
 }
 
 function nodeVersionSatisfied(): boolean {

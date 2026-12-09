@@ -356,11 +356,15 @@ export function renderErrorText(error: NexusError, format: McpFormat, projectRoo
       coverage: null,
     });
   }
+  // 14.0 channel discipline: MCP clients must never be told to run the CLI.
+  // Route every `nex ...` remedy to the human/CI operator instead.
   const suggestion =
-    error.suggestion === '' ? 'Run `nex doctor` for diagnostics.' : error.suggestion;
+    error.suggestion === ''
+      ? 'Ask the human/CI operator to run `nex doctor` for diagnostics before retrying.'
+      : error.suggestion;
   const command = suggestion.includes('nex ')
-    ? suggestion
-    : `Run \`nex doctor\` and retry. ${suggestion}`;
+    ? `Ask the human/CI operator to run: ${suggestion} (terminal only; MCP clients must not execute CLI commands).`
+    : `Stop and report this to the human/CI operator: ${suggestion}`;
   const prerequisites = `Node ${process.versions.node} (requires >=22.16.0); configuration: .nexus/nexus.config.json; git and tsconfig are checked by \`nex init\`.`;
   const pitfalls =
     'If a command name collides with another package, use the fallback command `anex`; an unapproved TypeScript config is never executed.';

@@ -12,7 +12,7 @@ import type { IdentityAssignment } from '../index/mapping.js';
 import { ArchitectureIndex } from './architecture.js';
 import { buildBlindSpots } from './blindspots.js';
 import { extractCalls, type CallExtractionResult } from './calls.js';
-import { extractDependencies } from './dependencies.js';
+import { extractDependencies, extractVueScriptDependencies } from './dependencies.js';
 import { extractStyleDependencies, type StyleExtractionResult } from './style.js';
 import type { CrossRootResolver } from './cross-root.js';
 
@@ -79,6 +79,15 @@ export function buildGraph(input: GraphBuildInput): GraphBuildResult {
     styleExtensions,
     crossRoot: input.crossRoot,
   });
+  const vueScriptDependencies = extractVueScriptDependencies({
+    projectRoot: input.projectRoot,
+    rootAbs: input.rootAbs,
+    rootId: input.rootId,
+    vueFiles,
+    compilerOptions: input.program.getCompilerOptions(),
+    scannedPaths,
+    styleExtensions,
+  });
   const style = extractStyleDependencies({
     projectRoot: input.projectRoot,
     rootAbs: input.rootAbs,
@@ -90,15 +99,17 @@ export function buildGraph(input: GraphBuildInput): GraphBuildResult {
     aliases: input.style.aliases,
     extensions: input.style.extensions,
   });
-  const dependencies = [...tsDependencies.dependencies, ...style.dependencies].sort(
-    (left, right) => {
-      if (left.sourceFile !== right.sourceFile) return left.sourceFile < right.sourceFile ? -1 : 1;
-      if (left.line !== right.line) return left.line - right.line;
-      if (left.col !== right.col) return left.col - right.col;
-      if (left.depType !== right.depType) return left.depType < right.depType ? -1 : 1;
-      return (left.targetFile ?? '') < (right.targetFile ?? '') ? -1 : 1;
-    },
-  );
+  const dependencies = [
+    ...tsDependencies.dependencies,
+    ...vueScriptDependencies.dependencies,
+    ...style.dependencies,
+  ].sort((left, right) => {
+    if (left.sourceFile !== right.sourceFile) return left.sourceFile < right.sourceFile ? -1 : 1;
+    if (left.line !== right.line) return left.line - right.line;
+    if (left.col !== right.col) return left.col - right.col;
+    if (left.depType !== right.depType) return left.depType < right.depType ? -1 : 1;
+    return (left.targetFile ?? '') < (right.targetFile ?? '') ? -1 : 1;
+  });
 
   const calls: CallExtractionResult =
     input.skipCalls === true
@@ -141,7 +152,7 @@ export function buildGraph(input: GraphBuildInput): GraphBuildResult {
   const blindSpots = buildBlindSpots({
     dependencies,
     calls: calls.calls,
-    dynamicImports: tsDependencies.dynamicImports,
+    dynamicImports: tsDependencies.dynamicImports + vueScriptDependencies.dynamicImports,
     styleFiles: style.files,
     styleUnresolvedReasons: style.unresolvedReasons,
     filesIgnored: input.coverage.filesIgnored,
@@ -159,8 +170,8 @@ export function buildGraph(input: GraphBuildInput): GraphBuildResult {
     blindSpots,
     moduleByPath: assigned.moduleByPath,
     stats: {
-      dynamicImports: tsDependencies.dynamicImports,
-      unresolvedDependencies: tsDependencies.unresolved,
+      dynamicImports: tsDependencies.dynamicImports + vueScriptDependencies.dynamicImports,
+      unresolvedDependencies: tsDependencies.unresolved + vueScriptDependencies.unresolved,
       crossRootEdges: tsDependencies.crossRootEdges,
       calls: calls.byResolution,
       style,

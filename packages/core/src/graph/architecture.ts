@@ -20,7 +20,7 @@ export interface ModuleAssignment {
 }
 
 /**
- * Explicit architecture modules (docs/phase-04/00-entry-and-decisions.md 3.2).
+ * Explicit architecture modules (docs/24-implementation-status.md 24.2).
  * Longest matching include pattern wins; ties break by module name. Overlaps
  * are reported, never silently resolved by directory name.
  */

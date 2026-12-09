@@ -1,7 +1,9 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
 
 import type { DependencyRecord, DependencyType, RelationEvidence } from '../model.js';
+import type { ScannedFile } from '../discovery/scan.js';
 import { ANALYZER_VERSION } from '../index/analyzer.js';
 import { isInside, relativePosix, toPosix } from '../util/paths.js';
 import type { CrossRootResolver } from './cross-root.js';
@@ -121,6 +123,52 @@ function rawSpecifiers(sourceFile: ts.SourceFile): RawSpecifier[] {
   return output;
 }
 
+/**
+ * `.vue` specifiers are invisible to `ts.resolveModuleName` (TypeScript has no
+ * `.vue` extension). Resolve them against the scan set directly — relative
+ * specifiers plus configured `paths` aliases — so an SFC import is a real
+ * certain edge instead of `not-found`.
+ */
+export function resolveVueSpecifier(input: {
+  specifier: string;
+  sourceFileName: string;
+  projectRoot: string;
+  compilerOptions: ts.CompilerOptions;
+  scannedPaths: ReadonlySet<string>;
+}): string | null {
+  const specifier = (input.specifier.split('?')[0] ?? '').trim();
+  if (!specifier.toLowerCase().endsWith('.vue')) return null;
+  const candidates: string[] = [];
+  if (specifier.startsWith('.')) {
+    candidates.push(path.resolve(path.dirname(path.resolve(input.sourceFileName)), specifier));
+  } else if (specifier.startsWith('/')) {
+    candidates.push(path.resolve(specifier));
+  } else {
+    const baseUrl = input.compilerOptions.baseUrl ?? input.projectRoot;
+    for (const [pattern, targets] of Object.entries(input.compilerOptions.paths ?? {})) {
+      const star = pattern.indexOf('*');
+      if (star === -1) {
+        if (pattern !== specifier) continue;
+        for (const target of targets) candidates.push(path.resolve(baseUrl, target));
+        continue;
+      }
+      const prefix = pattern.slice(0, star);
+      const suffix = pattern.slice(star + 1);
+      if (!specifier.startsWith(prefix) || !specifier.endsWith(suffix)) continue;
+      if (specifier.length < prefix.length + suffix.length) continue;
+      const middle = specifier.slice(prefix.length, specifier.length - suffix.length);
+      for (const target of targets) {
+        candidates.push(path.resolve(baseUrl, target.replace('*', middle)));
+      }
+    }
+  }
+  for (const candidate of candidates) {
+    const relative = relativePosix(input.projectRoot, candidate);
+    if (input.scannedPaths.has(relative)) return candidate;
+  }
+  return null;
+}
+
 function evidence(missReason: string | null, constraints: string[]): RelationEvidence {
   return {
     sourceOfTruth: 'ts-ast',
@@ -157,7 +205,22 @@ export function extractDependencies(input: DependencyExtractionInput): Dependenc
         input.compilerOptions,
         ts.sys,
       ).resolvedModule;
-      const resolvedFile = resolved === undefined ? null : path.resolve(resolved.resolvedFileName);
+      const vueResolved =
+        resolved === undefined
+          ? resolveVueSpecifier({
+              specifier: raw.specifier,
+              sourceFileName: sourceFile.fileName,
+              projectRoot: input.projectRoot,
+              compilerOptions: input.compilerOptions,
+              scannedPaths: input.scannedPaths,
+            })
+          : null;
+      const resolvedFile =
+        resolved !== undefined
+          ? path.resolve(resolved.resolvedFileName)
+          : vueResolved === null
+            ? null
+            : path.resolve(vueResolved);
 
       if (resolvedFile !== null && isInside(input.rootAbs, resolvedFile)) {
         const targetRelative = relativePosix(input.projectRoot, resolvedFile);
@@ -301,4 +364,201 @@ export function projectRelative(input: {
 }): string | null {
   if (!isInside(input.projectRoot, input.absolutePath)) return null;
   return toPosix(path.relative(input.projectRoot, input.absolutePath));
+}
+
+export interface VueScriptDependencyInput {
+  projectRoot: string;
+  rootAbs: string;
+  rootId: string;
+  vueFiles: readonly ScannedFile[];
+  compilerOptions: ts.CompilerOptions;
+  scannedPaths: ReadonlySet<string>;
+  styleExtensions: ReadonlySet<string>;
+}
+
+export interface VueScriptDependencyResult {
+  dependencies: DependencyRecord[];
+  unresolved: number;
+  dynamicImports: number;
+}
+
+interface ScriptRegion {
+  start: number;
+  text: string;
+}
+
+function scriptRegions(source: string): ScriptRegion[] {
+  const regions: ScriptRegion[] = [];
+  const pattern = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(source)) !== null) {
+    const inner = match[1] ?? '';
+    const matchIndex = match.index ?? 0;
+    const relative = match[0].indexOf(inner);
+    regions.push({ start: matchIndex + (relative < 0 ? 0 : relative), text: inner });
+  }
+  return regions;
+}
+
+function offsetPosition(source: string, offset: number): { line: number; col: number } {
+  const before = source.slice(0, offset);
+  const line = before.split('\n').length;
+  const lastBreak = before.lastIndexOf('\n');
+  return { line, col: offset - (lastBreak + 1) };
+}
+
+/**
+ * `.vue` files are not part of the TypeScript program, so the TS dependency
+ * pass never sees `<script>` imports. Parse each SFC's script block and emit
+ * file-level edges — including `.vue` -> `.vue` component imports, which used
+ * to be missing from `nex deps` and `impact`.
+ */
+export function extractVueScriptDependencies(
+  input: VueScriptDependencyInput,
+): VueScriptDependencyResult {
+  const dependencies: DependencyRecord[] = [];
+  let unresolved = 0;
+  let dynamicImports = 0;
+
+  for (const file of input.vueFiles) {
+    let source: string;
+    try {
+      source = fs.readFileSync(file.absolutePath, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const region of scriptRegions(source)) {
+      const scriptFile = ts.createSourceFile(
+        `${file.path}?script`,
+        region.text,
+        ts.ScriptTarget.Latest,
+        true,
+        ts.ScriptKind.TS,
+      );
+      const collected: Array<{
+        specifier: string;
+        depType: DependencyType;
+        dynamic: boolean;
+        offset: number;
+      }> = [];
+      for (const statement of scriptFile.statements) {
+        if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)) {
+          collected.push({
+            specifier: statement.moduleSpecifier.text,
+            depType: statement.importClause?.isTypeOnly === true ? 'import-type' : 'import',
+            dynamic: false,
+            offset: statement.moduleSpecifier.getStart(scriptFile),
+          });
+          continue;
+        }
+        if (
+          ts.isExportDeclaration(statement) &&
+          statement.moduleSpecifier !== undefined &&
+          ts.isStringLiteral(statement.moduleSpecifier)
+        ) {
+          collected.push({
+            specifier: statement.moduleSpecifier.text,
+            depType: 'export',
+            dynamic: false,
+            offset: statement.moduleSpecifier.getStart(scriptFile),
+          });
+        }
+      }
+      const stack: ts.Node[] = [scriptFile];
+      while (stack.length > 0) {
+        const node = stack.pop() as ts.Node;
+        if (ts.isCallExpression(node) && node.arguments.length === 1) {
+          const argument = node.arguments[0] as ts.Node;
+          if (
+            ts.isStringLiteral(argument) &&
+            node.expression.kind === ts.SyntaxKind.ImportKeyword
+          ) {
+            collected.push({
+              specifier: argument.text,
+              depType: 'dynamic-import',
+              dynamic: true,
+              offset: argument.getStart(scriptFile),
+            });
+          }
+        }
+        for (const child of node.getChildren(scriptFile)) stack.push(child);
+      }
+
+      for (const raw of collected) {
+        if (isStyleSpecifier(raw.specifier, input.styleExtensions)) continue;
+        if (raw.dynamic) dynamicImports += 1;
+        const absoluteScript = path.join(input.rootAbs, file.path);
+        const resolved = ts.resolveModuleName(
+          raw.specifier,
+          absoluteScript,
+          input.compilerOptions,
+          ts.sys,
+        ).resolvedModule;
+        const vueResolved =
+          resolved === undefined
+            ? resolveVueSpecifier({
+                specifier: raw.specifier,
+                sourceFileName: absoluteScript,
+                projectRoot: input.projectRoot,
+                compilerOptions: input.compilerOptions,
+                scannedPaths: input.scannedPaths,
+              })
+            : null;
+        const resolvedFile =
+          resolved !== undefined
+            ? path.resolve(resolved.resolvedFileName)
+            : vueResolved === null
+              ? null
+              : path.resolve(vueResolved);
+        const position = offsetPosition(source, region.start + raw.offset);
+        const isRelative = raw.specifier.startsWith('.') || raw.specifier.startsWith('/');
+        if (resolvedFile !== null) {
+          const targetRelative = relativePosix(input.projectRoot, resolvedFile);
+          if (input.scannedPaths.has(targetRelative)) {
+            const relationClass = raw.dynamic ? 'dynamic-unresolved' : 'certain';
+            if (raw.dynamic) unresolved += 1;
+            dependencies.push({
+              sourceFile: file.path,
+              targetFile: targetRelative,
+              sourceRootId: input.rootId,
+              targetRootId: input.rootId,
+              isCrossRoot: false,
+              depType: raw.depType,
+              specifier: raw.specifier,
+              relationClass,
+              confidence: raw.dynamic ? 'unresolved' : 'typed',
+              analysisEngine: 'vue-script',
+              line: position.line,
+              col: position.col,
+              unresolvedReason: raw.dynamic ? 'dynamic-import' : null,
+              evidence: evidence(raw.dynamic ? 'dynamic-import' : null, [
+                'vue-script-ast',
+                'types-resolved',
+              ]),
+            });
+            continue;
+          }
+        }
+        if (!isRelative) continue;
+        unresolved += 1;
+        dependencies.push({
+          sourceFile: file.path,
+          targetFile: null,
+          sourceRootId: input.rootId,
+          targetRootId: null,
+          isCrossRoot: false,
+          depType: raw.depType,
+          specifier: raw.specifier,
+          relationClass: 'dynamic-unresolved',
+          confidence: 'unresolved',
+          analysisEngine: 'vue-script',
+          line: position.line,
+          col: position.col,
+          unresolvedReason: 'not-found',
+          evidence: evidence('not-found', ['vue-script-ast', 'module-resolution-failed']),
+        });
+      }
+    }
+  }
+  return { dependencies, unresolved, dynamicImports };
 }

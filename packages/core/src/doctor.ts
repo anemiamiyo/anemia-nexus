@@ -362,15 +362,59 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorReport> {
         ),
       );
     } else {
-      checks.push(
-        check(
-          `surface:${root.rootId}`,
-          `API Surface (${root.rootId})`,
-          'pass',
-          `${surfaceRead.surface.entries.length} public entries, hash ${surfaceRead.surface.surfaceHash.slice(0, 12)}`,
-          { evidence: { surfaceHash: surfaceRead.surface.surfaceHash } },
-        ),
-      );
+      const surface = surfaceRead.surface;
+      // A warning is informational while entries exist; it is a real problem
+      // when the Surface resolved nothing, because doctoring would otherwise
+      // report a clean bill of health for an unanalysed public API.
+      const surfaceProblem =
+        surface.entries.length === 0 && (surface.warnings.length > 0 || surface.opaque.length > 0);
+      if (surfaceProblem) {
+        const reasons = [
+          ...surface.warnings,
+          ...(surface.opaque.length > 0
+            ? [
+                `${surface.opaque.length} opaque export record(s); first: ${
+                  surface.opaque[0]?.reason ?? 'unknown'
+                }`,
+              ]
+            : []),
+        ];
+        checks.push(
+          check(
+            `surface:${root.rootId}`,
+            `API Surface (${root.rootId})`,
+            'warn',
+            `${surface.entries.length} public entries; ${reasons.slice(0, 3).join('; ')}`,
+            {
+              suggestion:
+                'Fix the reported export target or entry configuration, then run `nex build` again.',
+              evidence: {
+                surfaceHash: surface.surfaceHash,
+                entries: surface.entries.length,
+                opaque: surface.opaque.length,
+                warnings: surface.warnings,
+              },
+            },
+          ),
+        );
+      } else {
+        checks.push(
+          check(
+            `surface:${root.rootId}`,
+            `API Surface (${root.rootId})`,
+            'pass',
+            `${surface.entries.length} public entries, hash ${surface.surfaceHash.slice(0, 12)}${
+              surface.warnings.length > 0 ? `; ${surface.warnings.length} warning(s)` : ''
+            }`,
+            {
+              evidence: {
+                surfaceHash: surface.surfaceHash,
+                ...(surface.warnings.length > 0 ? { warnings: surface.warnings } : {}),
+              },
+            },
+          ),
+        );
+      }
     }
 
     const dbPath = databasePath(projectRoot, root.rootId);

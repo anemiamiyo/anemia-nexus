@@ -236,8 +236,8 @@ export async function runInit(options: InitOptions): Promise<InitResult> {
       selectedCandidates.push(candidate);
     }
   } else {
-    throw nexusError('E15', 'non-interactive init requires --roots', {
-      reason: 'no --roots selection was provided',
+    throw nexusError('E00', 'non-interactive init requires --roots', {
+      reason: 'no --roots selection was provided and stdin is not a TTY',
       suggestion:
         'Pass --roots all or --roots <id,id>; candidates are listed in the error evidence.',
       evidence: {

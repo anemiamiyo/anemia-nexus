@@ -18,12 +18,14 @@
 | proper-lockfile | 索引并发保护 | 直接复用，禁止自研锁 |
 | postcss 系（postcss-scss / postcss-less / postcss-value-parser） | 样式文件级静态提取 | 只提取字符串字面量，不编译 |
 
+> **实现注记（0.1.0）**：实际交付未引入 dependency-cruiser、Knip、API Extractor 与 postcss 系；依赖/调用图、Surface 判定、重复检测与样式文件级解析均由本项目索引器实现。SCIP 使用 `@sourcegraph/scip-typescript@0.4.0` 包内的 protobuf 解析模块（npm 上不存在 `@sourcegraph/scip` 包）。差异与限制见 `24-implementation-status.md`。
+
 ## 3.1 选型结论前置（Phase 00 必须验证并给出结论）
 
 1. **唯一事实源**：语义查询以 SCIP 索引为主；ts-morph 只做语法层补全与局部 AST 操作。两套引擎对同一文件的符号结论必须在 Phase 00 抽样比对，冲突率与冲突类型写入报告。
 2. **ts-morph 不得全项目常驻**：它是全 AST 常驻内存，10 万行级项目将占用 GB 级内存。大项目必须走"预建索引 + 按需 addSourceFileAtPath"。
 3. **Vue 语义依赖语言核心**：@vue/compiler-sfc 只能提供 AST，无法回答"模板中使用了哪个组件的哪个 prop"。必须用 @vue/language-core 生成虚拟 TS 再交给 TS Compiler。
-4. **SCIP 链路需实测**：scip-typescript 要求项目可 typecheck 且 tsconfig 有效，产物为 index.scip（protobuf），解析依赖 @sourcegraph/scip；索引体积、生成耗时、monorepo 可用性须在 Phase 00 记录实测数据。
+4. **SCIP 链路需实测**：scip-typescript 要求项目可 typecheck 且 tsconfig 有效，产物为 index.scip（protobuf），解析依赖 @sourcegraph/scip；索引体积、生成耗时、monorepo 可用性须在 Phase 00 记录实测数据。**实现注记**：实际固定 `@sourcegraph/scip-typescript@0.4.0`，使用包内提供的 protobuf 解析模块；npm 上不存在 `@sourcegraph/scip`。
 5. 不要同时引入多个实现相同功能的大型分析引擎；不得把 dependency-cruiser 与 Knip 的结果混入同一张图，必须按 `analysisEngine` 字段区分。
 6. **MCP 用官方 SDK v2 拆分包**：服务端用 `@modelcontextprotocol/server`（stdio 传输），不用 v1 单体包、不手写 JSON-RPC；工具 schema 用 Standard Schema（Zod v4），输入输出同时声明；依赖锁定精确版本（见 14.1.3）。
 7. **样式链只做语法层**：样式依赖用 postcss 系只提取静态字符串（HTML 若开启再加 parse5），不引入 sass / less 编译器，不执行编译，不解析变量拼接。
