@@ -48,6 +48,9 @@ export type {
   SurfaceSnapshot,
 } from './surface/types.js';
 export type {
+  BuildExecutionEvent,
+  BuildExecutionInfo,
+  BuildExecutionMode,
   BuildOptions,
   BuildProgressEvent,
   BuildResult,
@@ -159,12 +162,16 @@ export type {
 export {
   GlobalResourceCoordinator,
   computeResourceBudget,
+  computeRootDependencies,
   computeRootWeights,
   detectAvailableMemoryMB,
   orderRootsByDependencies,
   DEGRADATION_LADDER,
 } from './scheduler.js';
 export type {
+  AdmissionResult,
+  ConcurrencyLimit,
+  ExecutionScope,
   ResourceConfig,
   ResourceBudget,
   ResourceSummary,

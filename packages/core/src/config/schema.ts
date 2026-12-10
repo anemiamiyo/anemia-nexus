@@ -27,6 +27,16 @@ export const budgetsSchema = z.strictObject({
 });
 
 /**
+ * `auto` (the default) lets the global scheduler derive parallelism from
+ * currently available memory, CPU and the root count. A number is a
+ * backward-compatible explicit upper bound; `1` therefore still means "build
+ * roots serially", while `--serial` always wins over both forms.
+ */
+export const concurrencySchema = z
+  .union([z.literal('auto'), z.number().int().positive().max(32)])
+  .default('auto');
+
+/**
  * Global Resource Coordinator limits (docs/05-data-model.md 5.10.3).
  * `maxMemoryMB` is optional: when absent the budget is derived from currently
  * available memory (Phase 07 decision D3). An explicit value still caps it.
@@ -34,7 +44,7 @@ export const budgetsSchema = z.strictObject({
  */
 export const resourcesSchema = z.strictObject({
   maxMemoryMB: z.number().int().positive().max(32768).optional(),
-  concurrency: z.number().int().positive().max(32).default(1),
+  concurrency: concurrencySchema,
 });
 
 export const outputSchema = z.strictObject({
@@ -153,6 +163,7 @@ export type NexusConfig = z.infer<typeof configSchema>;
 export type IgnoreConfig = z.infer<typeof ignoreSchema>;
 export type BudgetsConfig = z.infer<typeof budgetsSchema>;
 export type ResourcesConfig = z.infer<typeof resourcesSchema>;
+export type ConcurrencyConfig = z.infer<typeof concurrencySchema>;
 export type OutputConfig = z.infer<typeof outputSchema>;
 export type SurfaceConfig = z.infer<typeof surfaceSchema>;
 export type SurfaceManualConfig = z.infer<typeof surfaceManualSchema>;

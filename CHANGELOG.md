@@ -1,6 +1,28 @@
 # Changelog
 
-## 0.1.1 — 修订中（基于真实 Vue monorepo 测试报告）
+## 0.1.2 — 2026-12-10（多 Root 资源感知并行）
+
+### 新增
+
+- **多 Root 资源感知并行构建**：`resources.concurrency` 默认为 `"auto"`，按可用内存、CPU、用户上限与 root 数计算并发，并按依赖 Ready Queue 派发；每个 root 默认由独立子进程执行，使用独立 SQLite 连接与 per-root 锁。`nex build/update` 新增 `--concurrency <1..32>`，`--serial` 始终强制串行。
+- **自动降级**：子进程无法创建（`EPERM` / `EACCES` / `ENOENT`、IPC 初始化失败、Worker 入口不可用）时，无需重启 CLI 或改配置，自动切换为同一进程内的受限并发池；已派发/已提交的 root 不重复执行。stderr 打印 `process-parallel` / `process-fallback` / `serial`、并发上限与降级原因。
+- **可观测性**：构建结果的 `execution` 与 `resources` 提供父/子峰值 RSS、`estimatedTotalPeakMB`、worker PID、准入拒绝与降级次数；内部 Worker 入口不进入公开命令列表。
+
+### 改变
+
+- `resources.concurrency` 默认值由 `1` 改为 `"auto"`：新项目与未显式设置该项的配置默认启用自动并行。数字形式继续兼容（`concurrency: 1` 仍表示串行，不会被静默改写）；如需完全串行使用 `--serial`。
+- 单 root 或 `--concurrency 1` 时仍走串行路径；默认并行只对多 root 生效。
+- 版本号统一为 0.1.2（根 workspace 与 4 个子包、内部依赖、lockfile）。
+
+### 文档
+
+- `docs/05-data-model.md` 5.8.2 增加受限环境的执行降级（v1.25 裁定）；5.10.3 增加准入实现补充。
+- `docs/11-cli.md` 增加 `--concurrency`、执行模式/资源日志与 `execution` 字段。
+- `docs/16-nfr-and-errors.md` 测量字段增加执行模式、父子 RSS、降级与 spawn 失败。
+- `docs/24-implementation-status.md` 增加 Phase 08 实现裁定、2/4/8 root 实测与并行限制；`docs/00-revision-notes.md` v1.25 追记并行裁定。
+- 新增 `docs/phase-08-multi-root-parallel-build-report.md`；更新 `docs/architecture-issue-report-2026-12-10.md` 的问题二状态（已实施）与残余限制。
+
+## 0.1.1 — 2026-12-10（基于真实 Vue monorepo 测试报告）
 
 ### 修复
 

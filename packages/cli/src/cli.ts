@@ -32,6 +32,7 @@ import {
   diffCurrentSurface,
   type Coverage,
   type DependencyQueryType,
+  type BuildExecutionEvent,
   type QueryEnvelope,
   type StatusReport,
 } from 'anemia-core';
@@ -71,6 +72,46 @@ type ActionHandler = (context: CliContext, command: Command) => Promise<ActionOu
 
 function fallbackFormat(): OutputFormat {
   return process.stdout.isTTY === true ? 'pretty' : 'lines';
+}
+
+/**
+ * Phase 08 execution-mode log. It is deliberately written to stderr so JSON /
+ * lines output on stdout stays machine-parseable, and it reuses the existing
+ * quiet-mode contract instead of adding a new verbosity flag.
+ */
+function executionReporter(context: CliContext): (event: BuildExecutionEvent) => void {
+  return (event) => {
+    if (context.quiet) return;
+    if (event.type === 'mode-decided') {
+      process.stderr.write(`Build execution mode: ${event.mode}\n`);
+      process.stderr.write(`Resource budget: ${event.concurrency} workers\n`);
+      process.stderr.write(`Roots: ${event.roots}\n`);
+      process.stderr.write(`Reason: ${event.reason}\n`);
+      if (event.fallbackReason !== undefined) {
+        process.stderr.write(`Fallback reason: ${event.fallbackReason}\n`);
+      }
+      return;
+    }
+    if (event.type === 'fallback') {
+      process.stderr.write(`Build execution mode: ${event.mode}\n`);
+      process.stderr.write(`Reason: ${event.fallbackReason ?? event.reason}\n`);
+      process.stderr.write(`Fallback concurrency: ${event.concurrency}\n`);
+      return;
+    }
+    process.stderr.write(`Build concurrency adjusted to ${event.concurrency} (${event.reason})\n`);
+  };
+}
+
+function parseConcurrency(raw: unknown): number | undefined {
+  if (raw === undefined) return undefined;
+  const parsed = Number.parseInt(String(raw), 10);
+  if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 32) {
+    throw nexusError('E00', '--concurrency must be an integer between 1 and 32', {
+      reason: `received ${JSON.stringify(raw)}`,
+      suggestion: 'Pass --concurrency <1..32> or use --serial.',
+    });
+  }
+  return parsed;
 }
 
 /** Early failures (argument parsing, Node gate) have no CliContext yet. */
@@ -293,7 +334,7 @@ export function buildProgram(): Command {
   program
     .name('nex')
     .description(
-      'Anemia Nexus — deterministic index for change audit and API governance (0.1.0 preview)',
+      'Anemia Nexus — deterministic index for change audit and API governance (0.1.2 preview)',
     )
     .version(
       versionString({ projectRoot: process.cwd() }),
@@ -431,7 +472,8 @@ export function buildProgram(): Command {
       .command('build')
       .description('run a full build for every selected root')
       .helpGroup('Lifecycle')
-      .option('--serial', 'build roots serially (Phase 01 is serial)')
+      .option('--serial', 'build roots serially (concurrency 1)')
+      .option('--concurrency <n>', 'cap concurrent roots (1..32)')
       .option('--rebuild', 'force a full rebuild')
       .option('--budget-mb <n>', 'per-root memory budget hint'),
     ['nex build', 'nex build --serial --format json'],
@@ -448,6 +490,7 @@ export function buildProgram(): Command {
           });
         }
       }
+      const concurrency = parseConcurrency(opts.concurrency);
       // Config load is explicit here so a missing/unsafe config fails before scanning.
       const loadedConfig = await loadConfig({
         projectRoot: context.projectRoot,
@@ -458,7 +501,9 @@ export function buildProgram(): Command {
         projectRoot: context.projectRoot,
         loadedConfig,
         onProgress: progress.onProgress,
+        onExecution: executionReporter(context),
         serial: opts.serial === true,
+        concurrency,
         selectedRootIds: selectedRootIds(opts),
       }).finally(() => progress.finish());
       const failedRoots = result.failedRoots;
@@ -488,6 +533,8 @@ export function buildProgram(): Command {
           roots: result.roots,
           failedRoots,
           totalMs: result.totalMs,
+          resources: result.resources ?? null,
+          execution: result.execution ?? null,
           counts: {
             total: symbols,
             returned: symbols,
@@ -517,6 +564,7 @@ export function buildProgram(): Command {
       .option('--rebuild-affected', 'force a full rebuild for every changed root')
       .option('--files <glob>', 'treat matching project files as changed')
       .option('--serial', 'build roots serially (concurrency 1)')
+      .option('--concurrency <n>', 'cap concurrent roots (1..32)')
       .option('--budget-mb <n>', 'per-root memory budget hint'),
     ['nex update', 'nex update --files src/api.ts --format json'],
   );
@@ -543,7 +591,9 @@ export function buildProgram(): Command {
         projectRoot: context.projectRoot,
         loadedConfig,
         onProgress: progress.onProgress,
+        onExecution: executionReporter(context),
         serial: opts.serial === true,
+        concurrency: parseConcurrency(opts.concurrency),
         mode: 'update',
         selectedRootIds: selectedRootIds(opts),
         forceFull: opts.rebuildAffected === true,
@@ -589,6 +639,7 @@ export function buildProgram(): Command {
           failedRoots: result.failedRoots,
           totalMs: result.totalMs,
           resources: result.resources ?? null,
+          execution: result.execution ?? null,
           recovery: result.recovery ?? null,
           counts: {
             total: symbols,
@@ -1632,7 +1683,7 @@ export function buildProgram(): Command {
         throw nexusError('E24', `${name} is not provided`, {
           reason: 'this capability belongs to a later phase',
           suggestion:
-            '0.1.0 does not provide `nex test`; use `npm test` for the repository test suite, or `nex doctor` for diagnosis.',
+            '0.1.x does not provide `nex test`; use `npm test` for the repository test suite, or `nex doctor` for diagnosis.',
         });
       });
     });
@@ -1666,7 +1717,7 @@ Compatibility aliases (not shown above):
   agents       -> print agents
   skill        -> print skill
 
-0.1.0 provides: init, build, update, status, doctor, symbol, references, search, deps, api-snapshot, api-diff, impact, preflight, postflight, verify, context, similar, audit-duplicates, print, mcp.
+0.1.2 provides: init, build, update, status, doctor, symbol, references, search, deps, api-snapshot, api-diff, impact, preflight, postflight, verify, context, similar, audit-duplicates, print, mcp.
 Other commands return E24 "not provided"; they never return fake data.
 `,
   );

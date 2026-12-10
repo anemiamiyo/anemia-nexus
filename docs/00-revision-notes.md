@@ -42,7 +42,7 @@ v1.24 是**约束性修订**，不是功能版本。产品定位、技术选型�
 
 | 版本 | 主要内容 |
 |---|---|
-| v1.25 | 实现裁定：Surface 路径统一为 root-relative 匹配；`.vue` 导入进入依赖图（含 SFC 内 import AST），模板 `component-use` 指向组件符号；导入绑定按 `module + imported` 归并（8.4）；`status`/`doctor` 暴露 Surface warnings，空基线 `api-snapshot` 拒绝写入；`doctor --repair` 在根集合无法解析时零副作用；CLI 向上发现项目根；`init` 缺 `--roots` 改为 E00/64，`postflight` 区分"非 Git 仓库"与"环境阻止 spawn" |
+| v1.25 | 实现裁定：Surface 路径统一为 root-relative 匹配；`.vue` 导入进入依赖图（含 SFC 内 import AST），模板 `component-use` 指向组件符号；导入绑定按 `module + imported` 归并（8.4）；`status`/`doctor` 暴露 Surface warnings，空基线 `api-snapshot` 拒绝写入；`doctor --repair` 在根集合无法解析时零副作用；CLI 向上发现项目根；`init` 缺 `--roots` 改为 E00/64，`postflight` 区分"非 Git 仓库"与"环境阻止 spawn"。多 root 构建：默认 `resources.concurrency: "auto"`，子进程优先并行，子进程不可创建时自动降级为进程内受限并发；两种路径共用同一 Root Build、per-root 锁与独立 SQLite 连接，结果须等价（5.8.2、5.10.3） |
 | v1.24 | 本版：P0-01~P0-05、P1-01~P1-06、P2-01~P2-06 全部落文；新增第 23 章跨章节冲突登记、附录 A–D；完整性口径、符号身份模型、配置执行模型三处为不兼容修订 |
 | v1.23 | 新增 5.8 工作区配置与命令分发、5.9 查询期根路由；同步 5.7、11、12.1、16.3（E16）、17.2、19、20、21.1、22.2 |
 | v1.22 | 新增默认忽略基线（构建产物 / 依赖缓存 / 版本库与工具目录 / 索引自身），基线不可清空，反向纳入须显式 include |

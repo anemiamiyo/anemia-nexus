@@ -370,6 +370,13 @@ function updateLines(data: Row, s: Style = PLAIN): string[] {
       `${s.label('resources')} ${s.label('budgetMB')}=${s.num(resources.budgetMB)} ${s.label('concurrency')}=${s.num(resources.concurrency)} ${s.label('peakRssMB')}=${s.num(resources.peakRssMBGlobal)} ${s.label('availableMemMB')}=${s.num(resources.availableMemMB)} ${s.label('dynamicBudgetMB')}=${s.num(resources.dynamicBudgetMB)} ${s.label('configuredMaxMemoryMB')}=${s.value(field(resources.configuredMaxMemoryMB ?? 'auto'))} ${s.label('degraded')}=${Array.isArray(resources.degradedStages) ? (resources.degradedStages.length === 0 ? '[]' : resources.degradedStages.map((entry) => s.warn(String(entry))).join(',')) : '[]'}`,
     );
   }
+  const execution = asRecord(data.execution);
+  if (execution !== null) {
+    const fallback = typeof execution.fallbackReason === 'string' ? execution.fallbackReason : null;
+    lines.push(
+      `${s.label('execution')} ${s.label('mode')}=${s.value(String(execution.mode ?? '-'))} ${s.label('workers')}=${s.num(execution.concurrency)} ${s.label('processWorkers')}=${s.num(execution.processWorkers)} ${s.label('inProcessRoots')}=${s.num(execution.inProcessRoots)}${fallback === null ? '' : ` ${s.label('fallback')}=${s.warn(fallback)}`}`,
+    );
+  }
   const recovery = asRecord(data.recovery);
   if (recovery !== null) {
     const repaired = Array.isArray(recovery.repaired) ? recovery.repaired : [];

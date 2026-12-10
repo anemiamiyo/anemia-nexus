@@ -62,9 +62,14 @@ import {
   writeManifestAtomic,
   type RootManifest,
 } from '../store/manifest.js';
-import { withRootLock } from '../store/lock.js';
+import { withRootLock, clearDeadRootLock } from '../store/lock.js';
 import { crashPoint } from '../store/inject.js';
-import { beginIndexing, endIndexing, updateIndexingPhase } from '../store/state.js';
+import {
+  beginIndexing,
+  clearStaleIndexingMarker,
+  endIndexing,
+  updateIndexingPhase,
+} from '../store/state.js';
 import { recoverWorkspace } from '../store/recovery.js';
 import {
   buildWorkspaceSnapshot,
@@ -74,7 +79,9 @@ import {
 import {
   GlobalResourceCoordinator,
   computeResourceBudget,
+  computeRootDependencies,
   computeRootWeights,
+  detectAvailableMemoryMB,
   orderRootsByDependencies,
   type DegradationFlags,
   type ResourceSummary,
@@ -103,6 +110,13 @@ import {
   loadWorkspaceRootInfo,
   type WorkspaceRootInfo,
 } from '../graph/cross-root.js';
+import type { RootBuildTask } from '../worker/protocol.js';
+import {
+  RootWorkerClient,
+  WorkerRunError,
+  WorkerUnavailableError,
+  type WorkerSpawner,
+} from '../worker/client.js';
 
 export interface BuildProgressEvent {
   type:
@@ -151,10 +165,37 @@ export interface BuildResult {
   failedRoots: string[];
   totalMs: number;
   resources?: ResourceSummary;
+  execution?: BuildExecutionInfo;
   recovery?: {
     repaired: string[];
     invalid: string[];
   };
+}
+
+export type BuildExecutionMode = 'process-parallel' | 'process-fallback' | 'serial';
+
+export interface BuildExecutionInfo {
+  mode: BuildExecutionMode;
+  scope: 'process' | 'in-process';
+  concurrency: number;
+  roots: number;
+  reason: string;
+  fallbackReason?: string;
+  processWorkers: number;
+  /** PIDs of distinct child workers used for this build (process mode). */
+  workerPids: number[];
+  inProcessRoots: number;
+  serialRoots: number;
+  spawnFailures: number;
+}
+
+export interface BuildExecutionEvent {
+  type: 'mode-decided' | 'fallback' | 'concurrency-adjusted';
+  mode: BuildExecutionMode;
+  concurrency: number;
+  roots: number;
+  reason: string;
+  fallbackReason?: string;
 }
 
 export interface BuildOptions {
@@ -162,6 +203,19 @@ export interface BuildOptions {
   loadedConfig: LoadedConfig;
   onProgress?: (event: BuildProgressEvent) => void;
   serial?: boolean;
+  /**
+   * Test/perf override. `auto` (default) probes child-process capability and
+   * falls back automatically; `process` requires a worker; `in-process`
+   * skips workers; `serial` forces concurrency 1.
+   */
+  executionMode?: 'auto' | 'process' | 'in-process' | 'serial';
+  /** Test hook for spawning the internal worker; production uses fork(). */
+  workerSpawner?: WorkerSpawner;
+  /** Per-root timeout in the child process; defaults to 30 minutes (5.10.3). */
+  rootTimeoutMs?: number;
+  /** CLI `--concurrency N`: overrides the configured upper bound for this run. */
+  concurrency?: number;
+  onExecution?: (event: BuildExecutionEvent) => void;
   /** All selected roots; used only for declared-package boundary resolution. */
   workspaceRoots?: readonly WorkspaceRootInfo[];
   /** Phase 06: `update` skips fresh roots and classifies each root first. */
@@ -961,7 +1015,7 @@ async function analyzeRoot(
   };
 }
 
-interface BuildRootOutcome {
+export interface RootBuildOutcome {
   rootId: string;
   ok: true;
   buildId: string;
@@ -1038,7 +1092,7 @@ async function buildRoot(input: {
   changePlan: RootChangePlan | null;
   flags: DegradationFlags;
   gitCommit: string | null;
-}): Promise<BuildRootOutcome> {
+}): Promise<RootBuildOutcome> {
   const { root, options, sqliteVersion, rootSetHash, startedAt, mode, changePlan, flags } = input;
   const projectRoot = options.projectRoot;
   recoverPending(databasePath(projectRoot, root.rootId));
@@ -1281,6 +1335,49 @@ async function buildRoot(input: {
   }
 }
 
+export interface RootBuildRuntime {
+  signal?: AbortSignal;
+  onProgress?: (event: BuildProgressEvent) => void;
+  resourceInfo?: ResourceSummary;
+}
+
+/**
+ * Single execution boundary shared by the in-process executor and the child
+ * worker. Both paths acquire the same per-root lock and call the same
+ * `buildRoot`; no build logic is duplicated for the fallback mode.
+ */
+export async function executeRootBuildTask(
+  task: RootBuildTask,
+  runtime: RootBuildRuntime = {},
+): Promise<RootBuildOutcome> {
+  const options: BuildOptions = {
+    projectRoot: task.projectRoot,
+    loadedConfig: task.loadedConfig,
+    workspaceRoots: task.workspaceRoots,
+    onProgress: runtime.onProgress,
+    signal: runtime.signal,
+    resourceInfo: runtime.resourceInfo ?? task.resourceInfo,
+    lockWaitMs: task.lockWaitMs,
+  };
+  return withRootLock(
+    rootDirectory(task.projectRoot, task.root.rootId),
+    async () =>
+      buildRoot({
+        root: task.root,
+        effective: task.effective,
+        options,
+        sqliteVersion: task.sqliteVersion,
+        rootSetHash: task.rootSetHash,
+        startedAt: task.startedAt,
+        mode: task.mode,
+        changePlan: task.changePlan,
+        flags: task.flags,
+        gitCommit: task.gitCommit,
+      }),
+    task.lockWaitMs,
+  );
+}
+
 function zerosCoverage(): RootManifest['coverage'] {
   return {
     filesCovered: 0,
@@ -1514,17 +1611,12 @@ export async function buildWorkspace(options: BuildOptions): Promise<BuildResult
     manifests: initialManifests,
   });
 
-  // 5.10: budget, weights, dependency order and the degradation ladder.
   const previousPeaks = new Map<string, number>();
   for (const [rootId, manifest] of initialManifests) {
     if (manifest !== null && manifest.memory.peakRssMB > 0) {
       previousPeaks.set(rootId, manifest.memory.peakRssMB);
     }
   }
-  const resourceConfig = {
-    ...config.defaults.resources,
-    concurrency: options.serial === true ? 1 : config.defaults.resources.concurrency,
-  };
   const previousPeakValues = [...previousPeaks.values()];
   const estimatedPeakMB =
     previousPeakValues.length === 0
@@ -1532,11 +1624,90 @@ export async function buildWorkspace(options: BuildOptions): Promise<BuildResult
       : Math.round(
           previousPeakValues.reduce((sum, value) => sum + value, 0) / previousPeakValues.length,
         );
-  const budget = computeResourceBudget({
-    config: resourceConfig,
+
+  // --- Execution strategy decision (Phase 08) --------------------------------
+  const requestedExecution = options.executionMode ?? 'auto';
+  const configuredConcurrency = options.concurrency ?? config.defaults.resources.concurrency;
+  const serialConfigured = configuredConcurrency === 1;
+  let executionMode: BuildExecutionMode;
+  let executionReason: string;
+  let fallbackReason: string | undefined;
+  let spawnFailures = 0;
+  const abortAlreadyRequested = options.signal?.aborted === true;
+
+  if (options.serial === true || requestedExecution === 'serial' || serialConfigured) {
+    executionMode = 'serial';
+    executionReason =
+      options.serial === true || requestedExecution === 'serial'
+        ? 'forced serial execution'
+        : 'concurrency=1 configured';
+  } else if (requestedExecution === 'auto' && roots.length < 2) {
+    executionMode = 'serial';
+    executionReason = 'single root; parallel scheduling has no work to overlap';
+  } else if (requestedExecution === 'in-process') {
+    executionMode = 'process-fallback';
+    executionReason = 'in-process execution requested';
+    fallbackReason = 'in-process execution requested by caller';
+  } else if (abortAlreadyRequested) {
+    executionMode = 'serial';
+    executionReason = 'build cancelled before dispatch';
+  } else {
+    try {
+      await RootWorkerClient.probe({
+        projectRoot,
+        spawner: options.workerSpawner,
+        signal: options.signal,
+      });
+      executionMode = 'process-parallel';
+      executionReason = 'automatic resource allocation';
+    } catch (error) {
+      const unavailable =
+        error instanceof WorkerUnavailableError
+          ? { code: error.code, reason: error.reason }
+          : (() => {
+              const mapped = mapUnknownError(error);
+              return { code: mapped.code, reason: mapped.reason };
+            })();
+      if (requestedExecution === 'process') {
+        throw nexusError('E22', 'root worker could not be started', {
+          reason: `${unavailable.reason} (${unavailable.code})`,
+          suggestion:
+            'The environment blocked child-process creation. Grant process-spawn permission or run with in-process execution.',
+          evidence: { spawnError: unavailable.code },
+        });
+      }
+      spawnFailures += 1;
+      executionMode = 'process-fallback';
+      executionReason = `child process unavailable (${unavailable.code})`;
+      fallbackReason = `child process creation denied (${unavailable.code}): ${unavailable.reason}`;
+    }
+  }
+
+  const availableMemory = detectAvailableMemoryMB();
+  const budgetConfig = {
+    ...config.defaults.resources,
+    concurrency: executionMode === 'serial' ? (1 as const) : configuredConcurrency,
+  };
+  const processBudget = computeResourceBudget({
+    config: budgetConfig,
     rootCount: roots.length,
     estimatedPeakMB: options.budgetMB ?? estimatedPeakMB,
+    availableMemMB: availableMemory.availableMemMB,
+    workerOverheadMB: 64,
   });
+  const inProcessBudget = computeResourceBudget({
+    config: budgetConfig,
+    rootCount: roots.length,
+    estimatedPeakMB: options.budgetMB ?? estimatedPeakMB,
+    availableMemMB: availableMemory.availableMemMB,
+    inProcessMemoryFactor: 0.75,
+  });
+  const budget =
+    executionMode === 'process-parallel'
+      ? processBudget
+      : executionMode === 'serial'
+        ? { ...inProcessBudget, concurrency: 1 }
+        : inProcessBudget;
   const weights = computeRootWeights({
     roots,
     previousPeakMB: previousPeaks,
@@ -1545,6 +1716,8 @@ export async function buildWorkspace(options: BuildOptions): Promise<BuildResult
   const coordinator = new GlobalResourceCoordinator({
     budget,
     weights,
+    executionScope: executionMode === 'process-parallel' ? 'process' : 'in-process',
+    executionMode,
     onEvent: (event) => {
       emit(options, {
         type: 'write',
@@ -1553,18 +1726,12 @@ export async function buildWorkspace(options: BuildOptions): Promise<BuildResult
       });
     },
   });
+
   const ordered = orderRootsByDependencies(roots);
+  const dependencyEdges = computeRootDependencies(roots);
   const gitCommit = headCommit(projectRoot);
 
-  clearTmp(projectRoot);
-  const startedAt = new Date().toISOString();
-  const startedMs = Date.now();
-  const sampler = memorySampler();
-  const resultsByRoot = new Map<string, RootBuildResult>();
-  let cancelled = false;
-
-  // Change plans are computed before any root is built so the refresh guard
-  // can reject the whole call without partial writes (14.1.1).
+  // --- Change plans (computed before any write for the MCP guard) -------------
   const changePlans = new Map<string, RootChangePlan | null>();
   if (mode === 'update') {
     for (const root of ordered) {
@@ -1607,138 +1774,473 @@ export async function buildWorkspace(options: BuildOptions): Promise<BuildResult
     }
   }
 
+  // --- Ready-queue scheduler --------------------------------------------------
+  type TaskState = 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+  interface ScheduledTask {
+    root: RootCandidate;
+    effective: EffectiveRootConfig;
+    plan: RootChangePlan | null;
+    state: TaskState;
+    startedMs: number;
+    result?: RootBuildResult;
+  }
+  interface Settled {
+    rootId: string;
+    kind: 'ok' | 'error' | 'unavailable';
+    outcome?: RootBuildOutcome;
+    error?: unknown;
+    durationMs: number;
+  }
+
+  const tasks = new Map<string, ScheduledTask>();
   for (const root of ordered) {
-    const effective = effectiveByRoot.get(root.rootId) as EffectiveRootConfig;
-    const rootStarted = Date.now();
-    if (options.signal?.aborted) {
-      cancelled = true;
-      resultsByRoot.set(root.rootId, {
-        rootId: root.rootId,
-        ok: false,
-        buildId: null,
-        buildFingerprint: null,
-        files: 0,
-        symbols: 0,
-        references: 0,
-        durationMs: 0,
-        errorCode: 'E20',
-        errorMessage: 'build cancelled',
-        coverage: null,
-        degraded: [],
-        mode: 'full',
-        peakRssMB: 0,
-        degradedStages: [],
-        invalidatedFiles: [],
-      });
-      continue;
-    }
-    emit(options, { type: 'root-start', rootId: root.rootId, message: root.rootPath });
+    tasks.set(root.rootId, {
+      root,
+      effective: effectiveByRoot.get(root.rootId) as EffectiveRootConfig,
+      plan: changePlans.get(root.rootId) ?? null,
+      state: 'pending',
+      startedMs: 0,
+    });
+  }
+  const resultsByRoot = new Map<string, RootBuildResult>();
+  const running = new Map<string, Promise<Settled>>();
+  const workers = new Map<string, RootWorkerClient>();
+  let processDispatchEnabled = executionMode === 'process-parallel';
+  let cancelled = abortAlreadyRequested;
+  let processWorkers = 0;
+  const workerPids: number[] = [];
+  let inProcessRoots = 0;
+  let serialRoots = 0;
+  let cycleBreaks = 0;
 
-    const plan: RootChangePlan | null = changePlans.get(root.rootId) ?? null;
-    if (mode === 'update' && plan !== null && plan.mode === 'fresh') {
-      resultsByRoot.set(
-        root.rootId,
-        skippedResult(root, initialManifests.get(root.rootId) ?? null, Date.now() - rootStarted),
-      );
-      emit(options, {
-        type: 'root-done',
-        rootId: root.rootId,
-        message: 'fresh (no changes)',
-      });
-      continue;
-    }
+  const currentExecution = (): BuildExecutionInfo => ({
+    mode: executionMode,
+    scope: executionMode === 'process-parallel' ? 'process' : 'in-process',
+    concurrency: executionMode === 'serial' ? 1 : coordinator.concurrency,
+    roots: roots.length,
+    reason: executionReason,
+    fallbackReason,
+    processWorkers,
+    workerPids: [...workerPids],
+    inProcessRoots,
+    serialRoots,
+    spawnFailures,
+  });
+  const emitExecution = (type: BuildExecutionEvent['type']): void => {
+    const info = currentExecution();
+    options.onExecution?.({
+      type,
+      mode: info.mode,
+      concurrency: info.concurrency,
+      roots: info.roots,
+      reason: info.reason,
+      fallbackReason: info.fallbackReason,
+    });
+  };
+  emitExecution('mode-decided');
 
-    const flags = coordinator.flags();
-    if (flags.abort) {
-      resultsByRoot.set(root.rootId, {
-        rootId: root.rootId,
-        ok: false,
-        buildId: null,
-        buildFingerprint: null,
-        files: 0,
-        symbols: 0,
-        references: 0,
-        durationMs: Date.now() - rootStarted,
-        errorCode: 'E20',
-        errorMessage: 'aborted by resource coordinator',
-        coverage: null,
-        degraded: coordinator.currentStages(),
-        mode: plan?.mode === 'full' ? 'full' : 'incremental',
-        peakRssMB: 0,
-        degradedStages: coordinator.currentStages(),
-        invalidatedFiles: plan?.invalidatedFiles ?? [],
-      });
-      continue;
+  const maxParallel = (): number => {
+    if (executionMode === 'serial') return 1;
+    if (executionMode === 'process-fallback') {
+      return Math.max(1, Math.min(coordinator.concurrency, inProcessBudget.concurrency));
     }
+    return Math.max(1, coordinator.concurrency);
+  };
 
-    try {
-      buildOptions.resourceInfo = coordinator.resourceSummary();
-      const outcome = await withRootLock(
-        rootDirectory(projectRoot, root.rootId),
-        async () =>
-          buildRoot({
-            root,
-            effective,
-            options: buildOptions,
-            sqliteVersion: sqliteProbe.version,
-            rootSetHash,
-            startedAt,
-            mode: plan?.mode === 'full' ? 'full' : mode === 'update' ? 'incremental' : 'full',
-            changePlan: plan,
-            flags,
-            gitCommit,
-          }),
-        options.lockWaitMs,
-      );
-      const observed = coordinator.observePeak(root.rootId, outcome.peakRssMB);
-      resultsByRoot.set(root.rootId, {
+  const onAbort = (): void => {
+    if (cancelled) return;
+    cancelled = true;
+    for (const client of workers.values()) {
+      client.cancel('build cancelled');
+      const timer = setTimeout(() => client.kill(), 15_000);
+      timer.unref?.();
+    }
+  };
+  if (options.signal !== undefined) {
+    if (options.signal.aborted) onAbort();
+    else options.signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  const makeTask = (record: ScheduledTask): RootBuildTask => ({
+    taskId: `${record.root.rootId}-${Date.now().toString(36)}`,
+    projectRoot,
+    root: record.root,
+    effective: record.effective,
+    loadedConfig: buildOptions.loadedConfig,
+    workspaceRoots,
+    sqliteVersion: sqliteProbe.version,
+    rootSetHash,
+    startedAt,
+    mode: record.plan?.mode === 'full' ? 'full' : mode === 'update' ? 'incremental' : 'full',
+    changePlan: record.plan,
+    flags: coordinator.flags(),
+    gitCommit,
+    lockWaitMs: options.lockWaitMs,
+    resourceInfo: coordinator.resourceSummary(),
+  });
+
+  const cancelledResult = (record: ScheduledTask, reason: string): RootBuildResult => ({
+    rootId: record.root.rootId,
+    ok: false,
+    buildId: null,
+    buildFingerprint: null,
+    files: 0,
+    symbols: 0,
+    references: 0,
+    durationMs: 0,
+    errorCode: 'E20',
+    errorMessage: reason,
+    coverage: null,
+    degraded: coordinator.currentStages(),
+    mode: record.plan?.mode === 'full' ? 'full' : 'incremental',
+    peakRssMB: 0,
+    degradedStages: coordinator.currentStages(),
+    invalidatedFiles: record.plan?.invalidatedFiles ?? [],
+  });
+
+  const settle = async (settled: Settled): Promise<void> => {
+    running.delete(settled.rootId);
+    const record = tasks.get(settled.rootId);
+    if (record === undefined) return;
+    const rootStarted = record.startedMs;
+    if (settled.kind === 'unavailable') {
+      // The worker never received build-root, so the root is still unexecuted.
+      // Safe to requeue; no lock, DB write or temp directory can exist yet.
+      coordinator.release(settled.rootId);
+      record.state = 'pending';
+      spawnFailures += 1;
+      const message =
+        settled.error instanceof WorkerUnavailableError
+          ? settled.error.reason
+          : mapUnknownError(settled.error).reason;
+      processDispatchEnabled = false;
+      if (executionMode !== 'process-fallback') {
+        executionMode = 'process-fallback';
+        executionReason = 'child process became unavailable during dispatch';
+        fallbackReason = `child process creation denied: ${message}`;
+        emitExecution('fallback');
+      }
+      return;
+    }
+    if (settled.kind === 'ok' && settled.outcome !== undefined) {
+      const outcome = settled.outcome;
+      // Child RSS belongs to one worker and is safe to attribute to its root.
+      // In-process concurrency shares the parent heap, so the same number is
+      // process-wide; using it for a per-root admission/degradation decision
+      // would falsely abort later roots. Only use it when a single in-process
+      // root is active (serial or a bounded pool of one).
+      const attributableToRoot =
+        executionMode === 'process-parallel' ||
+        executionMode === 'serial' ||
+        (executionMode === 'process-fallback' && inProcessBudget.concurrency <= 1);
+      let observed: { degraded: boolean; stage: string | null } = {
+        degraded: false,
+        stage: null,
+      };
+      if (executionMode === 'process-parallel') {
+        coordinator.reportLivePeak(settled.rootId, outcome.peakRssMB);
+        observed = coordinator.observePeak(settled.rootId, outcome.peakRssMB);
+      } else if (attributableToRoot) {
+        observed = coordinator.observePeak(settled.rootId, outcome.peakRssMB);
+      }
+      coordinator.release(settled.rootId);
+      const result: RootBuildResult = {
         ...outcome,
         durationMs: Date.now() - rootStarted,
         errorCode: null,
         errorMessage: null,
         degradedStages: coordinator.currentStages(),
-      });
+      };
+      record.state = 'succeeded';
+      record.result = result;
+      resultsByRoot.set(settled.rootId, result);
       emit(options, {
         type: 'root-done',
-        rootId: root.rootId,
+        rootId: settled.rootId,
         message: `${outcome.symbols} symbols, ${outcome.references} references${observed.degraded ? `; degraded ${observed.stage}` : ''}`,
       });
-    } catch (error) {
-      const nexus = mapUnknownError(error);
-      recordFailure(projectRoot, root, nexus, rootStarted);
-      resultsByRoot.set(root.rootId, {
-        rootId: root.rootId,
-        ok: false,
-        buildId: null,
-        buildFingerprint: null,
-        files: 0,
-        symbols: 0,
-        references: 0,
-        durationMs: Date.now() - rootStarted,
-        errorCode: nexus.code,
-        errorMessage: nexus.reason,
-        errorSuggestion: nexus.suggestion === '' ? null : nexus.suggestion,
-        coverage: null,
-        degraded: coordinator.currentStages(),
-        mode: plan?.mode === 'full' ? 'full' : 'incremental',
-        peakRssMB: 0,
-        degradedStages: coordinator.currentStages(),
-        invalidatedFiles: plan?.invalidatedFiles ?? [],
+      return;
+    }
+
+    coordinator.release(settled.rootId);
+    let nexus =
+      settled.error instanceof WorkerRunError
+        ? settled.error.nexus
+        : mapUnknownError(settled.error);
+    if (cancelled && nexus.code !== 'E20') {
+      nexus = nexusError('E20', 'build cancelled', {
+        reason: nexus.reason,
+        suggestion: 'Re-run the build when the interruption is over; committed roots are intact.',
       });
+    }
+    if (settled.error instanceof WorkerRunError && settled.error.started) {
+      // A dead worker can leave a lock directory or indexing marker behind.
+      clearDeadRootLock(rootDirectory(projectRoot, settled.rootId));
+      clearStaleIndexingMarker(projectRoot, settled.rootId);
+    }
+    recordFailure(projectRoot, record.root, nexus, rootStarted);
+    const result: RootBuildResult = {
+      rootId: record.root.rootId,
+      ok: false,
+      buildId: null,
+      buildFingerprint: null,
+      files: 0,
+      symbols: 0,
+      references: 0,
+      durationMs: Date.now() - rootStarted,
+      errorCode: nexus.code,
+      errorMessage: nexus.reason,
+      errorSuggestion: nexus.suggestion === '' ? null : nexus.suggestion,
+      coverage: null,
+      degraded: coordinator.currentStages(),
+      mode: record.plan?.mode === 'full' ? 'full' : 'incremental',
+      peakRssMB: 0,
+      degradedStages: coordinator.currentStages(),
+      invalidatedFiles: record.plan?.invalidatedFiles ?? [],
+    };
+    record.state = 'failed';
+    record.result = result;
+    resultsByRoot.set(settled.rootId, result);
+    emit(options, {
+      type: 'root-failed',
+      rootId: settled.rootId,
+      message: `${nexus.code}: ${nexus.reason}`,
+    });
+  };
+
+  const startInProcess = (record: ScheduledTask, task: RootBuildTask): Promise<Settled> => {
+    const startedMs = record.startedMs;
+    if (executionMode === 'serial') serialRoots += 1;
+    else inProcessRoots += 1;
+    return executeRootBuildTask(task, {
+      signal: options.signal,
+      onProgress: (event) => emit(options, event),
+    }).then(
+      (outcome) => ({
+        rootId: record.root.rootId,
+        kind: 'ok' as const,
+        outcome,
+        durationMs: Date.now() - startedMs,
+      }),
+      (error: unknown) => ({
+        rootId: record.root.rootId,
+        kind: 'error' as const,
+        error,
+        durationMs: Date.now() - startedMs,
+      }),
+    );
+  };
+
+  const startProcess = (record: ScheduledTask, task: RootBuildTask): Promise<Settled> => {
+    const startedMs = record.startedMs;
+    return (async (): Promise<Settled> => {
+      let client: RootWorkerClient;
+      try {
+        client = await RootWorkerClient.start(task, {
+          projectRoot,
+          spawner: options.workerSpawner,
+          signal: options.signal,
+          timeoutMs: options.rootTimeoutMs,
+          onStarted: () =>
+            emit(options, {
+              type: 'root-start',
+              rootId: record.root.rootId,
+              message: record.root.rootPath,
+            }),
+          onProgress: (event) => emit(options, event),
+          onResource: (report) => coordinator.reportLivePeak(record.root.rootId, report.rssMB),
+        });
+      } catch (error) {
+        if (error instanceof WorkerUnavailableError) {
+          return {
+            rootId: record.root.rootId,
+            kind: 'unavailable',
+            error,
+            durationMs: Date.now() - startedMs,
+          };
+        }
+        return {
+          rootId: record.root.rootId,
+          kind: 'error',
+          error,
+          durationMs: Date.now() - startedMs,
+        };
+      }
+      workers.set(record.root.rootId, client);
+      processWorkers += 1;
+      if (client.pid !== undefined) workerPids.push(client.pid);
+      try {
+        const outcome = await client.run();
+        return {
+          rootId: record.root.rootId,
+          kind: 'ok',
+          outcome,
+          durationMs: Date.now() - startedMs,
+        };
+      } catch (error) {
+        return {
+          rootId: record.root.rootId,
+          kind: 'error',
+          error,
+          durationMs: Date.now() - startedMs,
+        };
+      } finally {
+        workers.delete(record.root.rootId);
+        await client.shutdown();
+      }
+    })();
+  };
+
+  const readyRecords = (): ScheduledTask[] =>
+    ordered
+      .map((root) => tasks.get(root.rootId))
+      .filter((record): record is ScheduledTask => record?.state === 'pending')
+      .filter((record) => {
+        const edges = dependencyEdges.get(record.root.rootId) ?? new Set<string>();
+        for (const dependencyId of edges) {
+          const dependency = tasks.get(dependencyId);
+          if (dependency === undefined) continue;
+          if (dependency.state === 'pending' || dependency.state === 'running') return false;
+        }
+        return true;
+      });
+
+  /**
+   * Dispatch one ready root. Returns `blocked` when memory admission rejects
+   * it (another root must finish first), and `dispatched`/`skipped` otherwise.
+   */
+  const dispatch = (record: ScheduledTask, force = false): 'dispatched' | 'skipped' | 'blocked' => {
+    const plan = record.plan;
+    record.startedMs = Date.now();
+    if (mode === 'update' && plan !== null && plan.mode === 'fresh') {
+      emit(options, {
+        type: 'root-start',
+        rootId: record.root.rootId,
+        message: record.root.rootPath,
+      });
+      record.state = 'succeeded';
+      const result = skippedResult(
+        record.root,
+        initialManifests.get(record.root.rootId) ?? null,
+        Date.now() - record.startedMs,
+      );
+      record.result = result;
+      resultsByRoot.set(record.root.rootId, result);
+      emit(options, {
+        type: 'root-done',
+        rootId: record.root.rootId,
+        message: 'fresh (no changes)',
+      });
+      return 'skipped';
+    }
+
+    const flags = coordinator.flags();
+    if (flags.abort) {
+      const result = cancelledResult(record, 'aborted by resource coordinator');
+      record.state = 'failed';
+      record.result = result;
+      resultsByRoot.set(record.root.rootId, result);
       emit(options, {
         type: 'root-failed',
-        rootId: root.rootId,
-        message: `${nexus.code}: ${nexus.reason}`,
+        rootId: record.root.rootId,
+        message: `E20: ${result.errorMessage ?? ''}`,
       });
-      if (nexus.code === 'E20') cancelled = true;
+      return 'skipped';
+    }
+
+    const admission = coordinator.reserve(record.root.rootId);
+    if (!admission.ok && !force) return 'blocked';
+    if (admission.forced) {
+      emitExecution('concurrency-adjusted');
+    }
+    record.state = 'running';
+    const task = makeTask(record);
+    const useProcess = processDispatchEnabled && executionMode === 'process-parallel';
+    if (!useProcess) {
+      emit(options, {
+        type: 'root-start',
+        rootId: record.root.rootId,
+        message: record.root.rootPath,
+      });
+    }
+    const promise = useProcess ? startProcess(record, task) : startInProcess(record, task);
+    running.set(record.root.rootId, promise);
+    return 'dispatched';
+  };
+
+  const cancelPending = (): void => {
+    for (const record of tasks.values()) {
+      if (record.state !== 'pending') continue;
+      record.state = 'cancelled';
+      const result = cancelledResult(record, 'build cancelled');
+      record.result = result;
+      resultsByRoot.set(record.root.rootId, result);
+      emit(options, {
+        type: 'root-failed',
+        rootId: record.root.rootId,
+        message: 'E20: build cancelled',
+      });
+    }
+  };
+
+  const startedAt = new Date().toISOString();
+  const startedMs = Date.now();
+  const sampler = memorySampler();
+
+  // Main dispatch loop: ready queue + bounded concurrency + memory admission.
+  while (true) {
+    if (!cancelled) {
+      let progress = true;
+      while (progress && running.size < maxParallel()) {
+        progress = false;
+        const ready = readyRecords();
+        if (ready.length === 0) break;
+        for (const record of ready) {
+          const outcome = dispatch(record);
+          if (outcome === 'blocked') continue;
+          progress = true;
+          break;
+        }
+      }
+      if (running.size === 0) {
+        const pending = ordered
+          .map((root) => tasks.get(root.rootId))
+          .filter((record): record is ScheduledTask => record?.state === 'pending');
+        if (pending.length > 0) {
+          // A dependency cycle must never deadlock the build: break it in
+          // stable discovery order. Cycles are malformed package graphs, so
+          // the break is logged, not silently treated as normal scheduling.
+          cycleBreaks += 1;
+          const forced = pending[0] as ScheduledTask;
+          emit(options, {
+            type: 'write',
+            rootId: forced.root.rootId,
+            message: 'dependency cycle detected in root graph; breaking it in stable order',
+          });
+          dispatch(forced, true);
+        }
+      }
+    }
+
+    if (running.size === 0) {
+      if (cancelled) cancelPending();
+      break;
+    }
+    const settled = await Promise.race(running.values());
+    await settle(settled);
+    if (cancelled) {
+      // Stop dispatching new roots; already running ones finish or cancel.
+      for (const client of workers.values()) client.cancel('build cancelled');
     }
   }
+
+  if (options.signal !== undefined) options.signal.removeEventListener('abort', onAbort);
 
   const results = discovery.roots
     .filter((root) => resultsByRoot.has(root.rootId))
     .map((root) => resultsByRoot.get(root.rootId) as RootBuildResult);
-  // A root that was not selected is not part of this command's result set.
   const finalPeakRssMB = sampler.stop();
+  coordinator.setParentPeak(finalPeakRssMB);
   const totalMs = Date.now() - startedMs;
 
   if (!cancelled) {
@@ -1763,7 +2265,7 @@ export async function buildWorkspace(options: BuildOptions): Promise<BuildResult
   emit(options, {
     type: 'workspace-done',
     rootId: '',
-    message: `${results.filter((result) => result.ok).length}/${results.length} roots ok in ${totalMs}ms, peak RSS ${finalPeakRssMB}MB`,
+    message: `${results.filter((result) => result.ok).length}/${results.length} roots ok in ${totalMs}ms, mode ${executionMode}, peak RSS ${finalPeakRssMB}MB${cycleBreaks > 0 ? `, ${cycleBreaks} cycle break(s)` : ''}`,
   });
   clearTmp(projectRoot);
   return {
@@ -1771,6 +2273,7 @@ export async function buildWorkspace(options: BuildOptions): Promise<BuildResult
     failedRoots: results.filter((result) => !result.ok).map((result) => result.rootId),
     totalMs,
     resources: coordinator.resourceSummary(),
+    execution: currentExecution(),
     recovery: { repaired: recovery.repaired, invalid: recovery.invalid },
   };
 }

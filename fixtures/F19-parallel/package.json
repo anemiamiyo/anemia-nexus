@@ -1,0 +1,7 @@
+{
+  "name": "f19-parallel-fixture",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "workspaces": ["packages/*"]
+}

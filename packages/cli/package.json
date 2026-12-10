@@ -1,9 +1,9 @@
 {
   "name": "anemia-cli",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
-  "description": "Command-line interface for Anemia Nexus (0.1.0 preview)",
+  "description": "Command-line interface for Anemia Nexus (0.1.2 preview)",
   "license": "Apache-2.0",
   "engines": {
     "node": ">=22.16.0"
@@ -26,8 +26,8 @@
     "anemia": "./dist/main.js"
   },
   "dependencies": {
-    "anemia-core": "0.1.1",
-    "anemia-mcp": "0.1.1",
+    "anemia-core": "0.1.2",
+    "anemia-mcp": "0.1.2",
     "commander": "15.1.0"
   },
   "scripts": {

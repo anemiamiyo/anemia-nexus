@@ -8,7 +8,7 @@
 
 ## 24.1 阶段结论
 
-Phase 00–07 已完成；产品以 **0.1.0 预览版**交付（4 个 workspace 包仍为 `private`）。0.1.1 为修订中版本，变更见 `CHANGELOG.md`。
+Phase 00–07 已完成；Phase 08（多 Root 资源感知并行）已作为 0.1.2 的功能任务交付。产品以 **0.1.2 预览版**交付（4 个 workspace 包仍为 `private`）。0.1.1 / 0.1.2 变更见 `CHANGELOG.md`。
 
 | 阶段 | 范围 | 结论 | 关键证据 |
 |---|---|---|---|
@@ -35,6 +35,7 @@ Phase 00–07 已完成；产品以 **0.1.0 预览版**交付（4 个 workspace 
 8. **`.vue` 导入**：进入依赖图（`analysisEngine = vue-script`，`certain`）；模板 `component-use` 指向组件符号；导入绑定按 `module + imported` 归并（8.4）。
 9. **Agent 通道**：Agent 只走 MCP 8 工具；CLI 只服务人类与 CI（14.0）。MCP 错误返回 `isError: true` 不 throw，format 仅 `lines` / `json`。
 10. **错误结构**：机器层错误字段位于顶层（`code` / `category` / `reason` / `file` / `suggestion` / `evidence` / `coverage`）；不再使用旧 `{ error: { ... } }` 包装。
+11. **多 Root 并行（Phase 08 任务）**：`resources.concurrency` 默认 `"auto"`（向后兼容仍接受数字，`1` 表示串行上限）；默认优先为每个 root 启动独立子进程，子进程无法创建（EPERM/EACCES/ENOENT、IPC 初始化失败、入口不可用）时自动降级为进程内受限并发。两种模式共用 `executeRootBuildTask`、per-root 锁、独立 SQLite 连接与同一 Commit 协议；调度器按依赖 Ready Queue + 内存准入派发，父子 RSS 分开记录，子进程完成后校准估算。`--serial` 始终优先；显式 `--concurrency N` 只设上限。
 
 ## 24.3 性能实测摘要
 
@@ -51,32 +52,45 @@ Phase 00–07 已完成；产品以 **0.1.0 预览版**交付（4 个 workspace 
 
 10k 行峰值 RSS 约 228 MB，SQLite 约 12 MB；50k / 300k / 1M 行档未验证，不外推。
 
+**Phase 08 多 Root 并行（2026-12-10 实测）**：`tools/perf/parallel.mjs --roots 2,4,8 --repetitions 2`，生成 2/4/8 个独立 root 的全量构建；`process-fallback` 以 `executionMode: in-process` 模拟子进程不可用。三次取中位；`parentPeakRssMB` 与 `rootPeakRssMB` 分开采样。
+
+| Roots | serial | process-parallel | process-fallback | 实际 workers（process / in-process） |
+|---|---|---|---|---|
+| 2 | 3201 ms | 5602 ms | 3057 ms | 1 / 1 |
+| 4 | 5828 ms | 6162 ms | 3245 ms | 3 / 3 |
+| 8 | 11535 ms | 7291 ms | 5164 ms | 7 / 6 |
+
+结论：8 root 时子进程并行把墙钟从 11.5 s 降到 7.3 s；2–4 个小 root 时 worker 启动与独立 SCIP 子进程的固定开销抵消收益，子进程模式反而慢于串行/进程内模式。这是如实记录，不据此关闭默认子进程优先策略。8 root 进程内模式父进程峰值约 1.5 GB，子进程模式各 worker 峰值约 188 MB、父进程约 552 MB；进程内峰值是共享 V8 堆的进程级读数，不能当作单 root 峰值。
+
 ## 24.4 当前已知限制
 
 1. **文件级增量未实现**：单文件改动会重建整个 root，P3 因此超 2 s；不得把 root 级重建表述为文件级增量。
 2. **10k 档查询 p95 超 30 ms 目标**：查询期需要读取状态与覆盖信息，未做跨调用缓存。
-3. **多 root 默认串行**：`resources.concurrency` 默认 1；调度器计算并发位但不启动并行子进程。
-4. **大仓库未验证**：只测到 10k 行；50k / 300k / 1M 行档没有实测记录，不能外推。
-5. **Vue 调用图未实现**：静态调用边只覆盖 TS/TSX；Vue `<script>` 与模板表达式不产调用边，避免伪造。
-6. **样式能力是文件级**：只做 CSS/SCSS/Less 文件依赖与字面量路径解析，不做选择器、类名消费方或完整 Sass 语义；实现使用有限扫描器，未引入 postcss-scss / postcss-less。
-7. **查询期新鲜度有 stat 快路径**：path/size/mtime 未变时跳过内容哈希；若外部工具保留 size 与 mtime 改写内容，可能暂时误判 `fresh`，直到下一次 `update` / `build`。
-8. **MCP 边界**：`refresh` 只增量，超过 200 文件、全局重建或持锁时拒绝并提示走 CLI；`--read-only` 只注册 7 个工具；watch 依赖平台递归监听，事件只作信号，不承诺零丢事件。
-9. **`nex test` 未提供**：固定返回 E24；`status --json-schema` 自 0.1.1 起可用。
-10. **发布状态**：4 个包仍为 `private: true`，没有 changesets 正式发布；`npm pack` 验证只证明可安装性，第 5 项为首次发布自洽检查，不是跨版本比较。
-11. **Surface 首次基线**：仓库没有已发布旧版本时，`api-snapshot` 只能建立自洽基线，不构成跨版本兼容结论。
-12. **`doctor --repair` 的保守性**：只修 `.nexus/` 派生数据；损坏的 committed DB 保留供检查，需人工删除后重建。
-13. **第三方分析器复用少于设计表**：未引入 dependency-cruiser、Knip、API Extractor；依赖/调用图、Surface 与重复检测均为自研索引与规则实现（第 3 章「实现注记」）。
+3. **小规模并行收益有限**：2–4 个极小 root 时，worker 启动与每 worker 独立 SCIP 子进程的固定开销可能抵消并行收益（实测 2 root 3201 ms → 5602 ms）。默认仍优先子进程；对极小工作区可用 `--serial` 或 `--concurrency 1`。
+4. **进程内降级峰值不可按 root 归属**：多个 root 共享同一 V8 堆，`manifest.memory.peakRssMB` 与 `resources.peakRssMBGlobal` 是进程级读数；该模式只做进程级保守准入，不据此触发 per-root 降级阶梯。子进程模式按 worker 自身 RSS 归属。
+5. **Windows 跨进程实时 RSS 不假设可用**：使用历史峰值、worker 上报与完成后校准，不轮询任意子进程的实时 RSS；估算可能保守或滞后。
+6. **大仓库未验证**：只测到 10k 行；50k / 300k / 1M 行档没有实测记录，不能外推；Phase 08 并行只测到 8 个 root 的合成项目。
+7. **Vue 调用图未实现**：静态调用边只覆盖 TS/TSX；Vue `<script>` 与模板表达式不产调用边，避免伪造。
+8. **样式能力是文件级**：只做 CSS/SCSS/Less 文件依赖与字面量路径解析，不做选择器、类名消费方或完整 Sass 语义；实现使用有限扫描器，未引入 postcss-scss / postcss-less。
+9. **查询期新鲜度有 stat 快路径**：path/size/mtime 未变时跳过内容哈希；若外部工具保留 size 与 mtime 改写内容，可能暂时误判 `fresh`，直到下一次 `update` / `build`。
+10. **MCP 边界**：`refresh` 只增量，超过 200 文件、全局重建或持锁时拒绝并提示走 CLI；`--read-only` 只注册 7 个工具；watch 依赖平台递归监听，事件只作信号，不承诺零丢事件。
+11. **`nex test` 未提供**：固定返回 E24；`status --json-schema` 自 0.1.1 起可用。
+12. **发布状态**：4 个包仍为 `private: true`，没有 changesets 正式发布；`npm pack` 验证只证明可安装性，第 5 项为首次发布自洽检查，不是跨版本比较。
+13. **Surface 首次基线**：仓库没有已发布旧版本时，`api-snapshot` 只能建立自洽基线，不构成跨版本兼容结论。
+14. **`doctor --repair` 的保守性**：只修 `.nexus/` 派生数据；损坏的 committed DB 保留供检查，需人工删除后重建。
+15. **第三方分析器复用少于设计表**：未引入 dependency-cruiser、Knip、API Extractor；依赖/调用图、Surface 与重复检测均为自研索引与规则实现（第 3 章「实现注记」）。
 
 ## 24.5 可复核入口
 
 | 内容 | 位置 |
 |---|---|
 | 变更摘要 | `CHANGELOG.md` |
+| 多 Root 并行实施报告 | `docs/phase-08-multi-root-parallel-build-report.md` |
 | 发布验证（12 项） | `docs/release/0.0.0.md` |
 | 0.1.0 预览版说明 | `docs/release/0.1.0-preview.md` |
 | 架构与契约 | `docs/01`–`docs/23`、`appendix-a-d.md` |
 | Node API 最低版本 | `docs/runtime-api.md` |
-| 测试与性能命令 | `npm test`、`npm run typecheck`、`npm run gate:incremental`、`npm run perf` |
+| 测试与性能命令 | `npm test`、`npm run typecheck`、`npm run gate:incremental`、`npm run perf`、`node tools/perf/parallel.mjs --roots 2,4,8` |
 | 历史阶段原文 | git 提交 `4367aa6` 及更早版本中的 `docs/phase-00/` … `docs/phase-07/` |
 
 维护规则：行为变化先更新 `CHANGELOG.md`；已知限制变化同步更新本文件；涉及架构、数据模型、公开接口或验收口径的变更仍须按 `20-prohibitions.md` 20.6 走规范评审，不能只改本文件。

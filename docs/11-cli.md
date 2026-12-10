@@ -72,8 +72,8 @@ v1.24 对本章做了结构性重排（P2-01/P2-02），并修复 v1.23 中参�
 | 命令 | 专有参数 |
 |---|---|
 | `init` | `--roots <sel>`、`--write-config`、`--force`（覆盖已有配置，需 `--yes`）、`--no-typecheck`（跳过独立 tsc 校验，不推荐） |
-| `build` | `--serial`、`--rebuild`、`--budget-mb <n>`（单 root 上限） |
-| `update` | `--rebuild-affected`、`--files <glob>`、`--serial`、`--budget-mb <n>` |
+| `build` | `--serial`、`--concurrency <1..32>`、`--rebuild`、`--budget-mb <n>`（单 root 上限） |
+| `update` | `--rebuild-affected`、`--files <glob>`、`--serial`、`--concurrency <1..32>`、`--budget-mb <n>` |
 | `status` | `--roots <sel>`、`--json-schema`（打印输出 Schema；0.1.1 起提供） |
 | `doctor` | `--schema`、`--mcp`、`--dump-vue-map <file>`、`--repair`（需 `--yes`） |
 | `symbol` | `--history`、`--expand` |
@@ -91,6 +91,8 @@ v1.24 对本章做了结构性重排（P2-01/P2-02），并修复 v1.23 中参�
 | `print` | `<asset>`（必填，三选一）、`--client <dsh\|claude\|cursor>`（仅 mcp-config） |
 | `mcp` | `--watch`、`--read-only`、`--auto-bootstrap`、`--project <path>`（MCP 客户端从任意 cwd 拉起时指定项目根） |
 | `test` | 未实现；设计参数为 `--fixtures <dir>`、`--project <name>`、`--scale <n>` |
+
+`build` / `update` 在 stderr 明确打印本次执行模式（`process-parallel` / `process-fallback` / `serial`）、实际并发上限、root 数与降级原因；`--quiet` 时不打印。JSON/lines 输出同时提供 `execution` 对象（`mode`、`concurrency`、`processWorkers`、`inProcessRoots`、`fallbackReason`、`workerPids`），`resources` 提供 `parentPeakRssMB` 与 `estimatedTotalPeakMB`。
 
 ## 11.4 格式与优先级
 
@@ -152,4 +154,12 @@ nex search trim --path "src/utils/**" --type fn
 - `nex status --json-schema` 自 0.1.1 起提供：输出带 `$id` 的版本化 JSON Schema（`status-v1.json`），描述 `status --format json` 的 envelope 与新增字段；不再返回 E24。
 - `nex test` 仍未提供，固定返回 E24。
 - 11.3 的参数表已按 0.1.1 的实际 `--help` 校正；新增参数（`init --no-typecheck`、`update --serial/--budget-mb`、`impact --no-template`、`context --symbol/--depth`、`audit-duplicates --scope`、`preflight --symbol/--depth`、`postflight --only`、`verify --purpose`）以实现为准。
+
+## 0.1.2 实现补充：多 Root 并行与执行模式
+
+- `build` / `update` 新增 `--concurrency <1..32>`：设置本次运行的并发上限（`1` 等价串行）。`--serial` 始终优先于自动并行与降级，`resources.concurrency` 缺省为 `"auto"`。
+- stderr 打印 `Build execution mode: process-parallel | process-fallback | serial`、`Resource budget: N workers`、root 数与降级原因；`--quiet` 不打印。
+- JSON / lines 输出的 `execution` 提供 `mode`、`concurrency`、`processWorkers`、`inProcessRoots`、`fallbackReason`、`workerPids`；`resources` 提供 `parentPeakRssMB` 与 `estimatedTotalPeakMB`。
+- 内部 Worker 入口（`dist/worker.js`）不是公开命令，也不在包 `exports` 中；`nex --help` 不列出。
+- 完整实施与验证见 `phase-08-multi-root-parallel-build-report.md`。
 

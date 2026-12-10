@@ -6,7 +6,12 @@ import { defineConfig } from 'tsup';
  * any SQLite driver.
  */
 export default defineConfig({
-  entry: ['src/index.ts'],
+  entry: {
+    index: 'src/index.ts',
+    // Internal one-shot root worker (Phase 08). Not a package export and not a
+    // public CLI command; the parent resolves it next to dist/index.js.
+    worker: 'src/worker/entry.ts',
+  },
   format: ['esm'],
   target: 'node20',
   platform: 'node',

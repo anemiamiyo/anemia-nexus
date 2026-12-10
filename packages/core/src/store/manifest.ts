@@ -128,6 +128,19 @@ export interface RootManifest {
     dynamicBudgetMB?: number;
     configuredMaxMemoryMB?: number | null;
     autoBudget?: boolean;
+    /** Phase 08 execution-mode observability. Older manifests omit these. */
+    executionMode?: 'process-parallel' | 'process-fallback' | 'serial';
+    executionScope?: 'process' | 'in-process';
+    admissionLimitMB?: number;
+    parentReserveMB?: number;
+    systemReserveMB?: number;
+    workerOverheadMB?: number;
+    activeReservations?: number;
+    activeReservedMB?: number;
+    admissionRejections?: number;
+    forcedSerialAdmissions?: number;
+    parentPeakRssMB?: number;
+    estimatedTotalPeakMB?: number;
   };
   warnings: Array<{ code: string; message: string; severity: 'warning' | 'error' }>;
   configLoads: Array<{

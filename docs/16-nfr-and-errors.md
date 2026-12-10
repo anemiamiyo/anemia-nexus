@@ -63,6 +63,10 @@ v1.23 只给了"全量 build / 增量 update / 单查询"三档，无法定位�
 | `scenario` | P1–P8 |
 | `durationMs` | 该场景耗时 |
 | `peakRssMB` | 峰值 RSS（`process.memoryUsage().rss` 采样，采样间隔记为 50ms） |
+| `executionMode` / `workers` | 实际执行模式（`process-parallel` / `process-fallback` / `serial`）、并发上限与进程内 root 数 |
+| `parentPeakRssMB` / `childPeakRssMB` | 父进程峰值与各子进程峰值分别记录；不得把子进程 RSS 求和当作父进程 RSS |
+| `estimatedTotalPeakMB` | 保守总峰值估计（父进程 + 各 root 峰值）；进程内模式不得重复累加同一进程 |
+| `spawnFailures` / `fallbackReason` | 子进程创建失败次数与降级原因（无降级记 0 / null） |
 | `sqliteSizeMB` | DB 文件大小（含 WAL） |
 | `degraded` | 是否降级、降级项 |
 | `failureMode` | 失败点与恢复耗时（P8 必填） |
