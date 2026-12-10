@@ -163,3 +163,14 @@ nex search trim --path "src/utils/**" --type fn
 - 内部 Worker 入口（`dist/worker.js`）不是公开命令，也不在包 `exports` 中；`nex --help` 不列出。
 - 完整实施摘要与性能数据见 `24-implementation-status.md` §24.3 / §24.4。
 
+## 0.1.3 实现补充：路径输入基准（发版前修复）
+
+接受文件路径的命令（`deps`、`impact`、`preflight`、`postflight` 的目标路径）按固定顺序解释输入：
+
+1. **项目根相对**（文档契约，也是脚本 / CI 的写法）；
+2. **当前目录相对**（进入子包后直接执行时的直觉写法）；
+3. **绝对路径**。
+
+实现取第一个能被索引命中的候选，因此从仓库根执行 `nex deps packages/ui/src/x.ts` 与进入 `packages/ui` 执行 `nex deps src/x.ts` 等价。使用 cwd 候选时，输出 `notes` 会包含 `path-basis: resolved "..." relative to the current directory (...)`；两个候选都不命中时，错误 `evidence.candidates[]` 同时给出 `path` 与 `basis`。符号名（如 `nex impact --symbol Button`）不受该规则影响。
+
+跨 root 消费方的说明：`nex references` 按名查询时，若同名符号在不同 root 是不同 `symbolId`，`counts.total` 是这些符号之和，不再被当作单一符号引用数——输出会附加 `matched N distinct Symbol identities` 的 note，可用 `symbolId` 或 `--root` 收窄。`nex impact` 会把"兄弟 root 导入了本包、但不计入跨 root 边"的文件作为 `multi-root / package-boundary-consumer` 盲区报告；其中无法解析的消费方按 `docs/10` §10.1 抬到 High。

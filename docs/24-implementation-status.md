@@ -37,6 +37,7 @@ Phase 00–07 已完成；Phase 08（多 Root 资源感知并行）已作为 0.1
 10. **错误结构**：机器层错误字段位于顶层（`code` / `category` / `reason` / `file` / `suggestion` / `evidence` / `coverage`）；不再使用旧 `{ error: { ... } }` 包装。
 11. **多 Root 并行（Phase 08 任务）**：`resources.concurrency` 默认 `"auto"`（向后兼容仍接受数字，`1` 表示串行上限）；默认优先为每个 root 启动独立子进程，子进程无法创建（EPERM/EACCES/ENOENT、IPC 初始化失败、入口不可用）时自动降级为进程内受限并发。两种模式共用 `executeRootBuildTask`、per-root 锁、独立 SQLite 连接与同一 Commit 协议；调度器按依赖 Ready Queue + 内存准入派发，父子 RSS 分开记录，子进程完成后校准估算。`--serial` 始终优先；显式 `--concurrency N` 只设上限。
 
+12. **跨 root 消费方与路径基准（发版前修复，2026-12-10）**：`impact` 不再把"兄弟 root 导入了本包"当作 Low——存在 `multi-root / package-boundary-consumer` 盲区时按 `docs/10` §10.1 抬到 High，无解析失败的已声明消费方抬到 Medium；这些文件仍不并入影响面（`docs/05` §5.7 禁止用 paths 推断跨包依赖）。`.vue` `<script>` 中对 workspace 包的裸导入现在走同一 `package-boundary` 判定（此前被静默丢弃），`crossRootEdges` 同时计入 `vue-script` 与 `ts-ast`。`references` 按名查询命中多个 `symbolId` 时输出"多个身份、计数为求和"的 note。`deps` / `impact` 的目标路径先按项目根、再按 cwd 解析，使用 cwd 时输出 `path-basis`。Vue `<script>` 依赖解析改用 `ScannedFile.absolutePath`，修复嵌套 root 下 `.vue` 导入全部 `not-found` 的缺陷。
 ## 24.3 性能实测摘要
 
 `tools/perf/run.mjs`，1k / 5k / 10k 行生成项目，3 次取中位；峰值 RSS 为构建 CLI 进程采样（不含 SCIP 子进程）。完整数据见 `docs/release/0.0.0.md` 与 git 历史中的 Phase 06/07 报告。
@@ -87,6 +88,8 @@ Phase 00–07 已完成；Phase 08（多 Root 资源感知并行）已作为 0.1
 |---|---|
 | 变更摘要 | `CHANGELOG.md` |
 | Vue `<script>` 调用图夹具与门禁 | `fixtures/F20-vue-script-calls`、`packages/core/test/vue-calls.test.ts` |
+| Dogfood 发布门禁（Surface 恢复、`.vue` 依赖、跨 root 消费风险、同名计数） | `npm run gate:dogfood`；`tools/dogfood/verify.mjs` |
+| 发版前修复夹具（嵌套 root / dist exports / 跨 root 同名） | `fixtures/F23-vue-script-subroot`、`fixtures/F24-dist-exports`、`fixtures/F25-same-name`；`packages/core/test/vue-calls.test.ts`、`surface.test.ts`、`regressions.test.ts` |
 | 窄快路径（实验性）实施报告与夹具 | `docs/phase-09-file-fastpath-report.md`、`fixtures/F21-file-fastpath`、`fixtures/F22-vue-script-fastpath`、`packages/core/test/fastpath*.test.ts`、`tools/perf/fastpath.mjs` |
 | 发布验证（12 项） | `docs/release/0.0.0.md` |
 | 架构与契约 | `docs/01`–`docs/23`、`appendix-a-d.md` |

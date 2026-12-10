@@ -35,6 +35,7 @@ import {
   type ReadStore,
 } from '../store/read.js';
 import { readHistory } from '../store/history.js';
+import { targetPathCandidates } from '../util/paths.js';
 import { readSurface } from '../surface/store.js';
 import { buildSurfaceLookup, type SurfaceLookup } from '../surface/service.js';
 import type { SurfaceEntry, SurfaceInternalRecord } from '../surface/types.js';
@@ -588,6 +589,7 @@ export async function queryReferences(
   const roots = selection.roots;
   const groups: Array<RootGroup<ReferenceItem>> = [];
   const notes: string[] = [];
+  const identities = new Map<string, { roots: Set<string> }>();
   let firstSymbol: SymbolRecord | null = null;
   for (const root of roots) {
     const store = openReadStore(databasePath(options.projectRoot, root.rootId));
@@ -607,6 +609,9 @@ export async function queryReferences(
         continue;
       }
       firstSymbol ??= symbol;
+      const identity = identities.get(symbol.symbolId) ?? { roots: new Set<string>() };
+      identity.roots.add(root.rootId);
+      identities.set(symbol.symbolId, identity);
       const rows = readReferencesTo(store, symbol.symbolId).filter(
         (row) =>
           (includeHeuristic || row.relationClass !== 'heuristic') &&
@@ -649,6 +654,14 @@ export async function queryReferences(
       suggestion: 'Run `nex search <name>` or pass another --root.',
       evidence: { roots: roots.map((root) => root.rootId) },
     });
+  }
+  if (identities.size > 1) {
+    const listed = [...identities.entries()]
+      .map(([symbolId, identity]) => `${symbolId}@${[...identity.roots].join('+')}`)
+      .join(', ');
+    notes.push(
+      `matched ${identities.size} distinct Symbol identities named "${identifier}" (${listed}); counts.total sums their references and is not a single-symbol reference count — pass a symbolId or --root to scope the query`,
+    );
   }
   const result = groupedEnvelope({
     command: 'references',
@@ -895,15 +908,6 @@ export interface DependencyQueryResult {
   };
 }
 
-function normalizeTargetPath(projectRoot: string, target: string): string {
-  const absolute = path.resolve(projectRoot, target);
-  const relative = path.relative(projectRoot, absolute);
-  if (!relative.startsWith('..') && !path.isAbsolute(relative)) {
-    return relative.replace(/\\/g, '/');
-  }
-  return target.replace(/\\/g, '/').replace(/^\.\//, '');
-}
-
 function dependencyItem(rootId: string, dependency: DependencyRecord): DependencyItem {
   return {
     kind: 'dependency',
@@ -939,6 +943,7 @@ interface DependencyRootAnalysis {
 
 function analyzeDepsForRoot(
   projectRoot: string,
+  cwd: string,
   root: RootStatus,
   target: string,
   type: DependencyQueryType,
@@ -1120,19 +1125,36 @@ function analyzeDepsForRoot(
       }
       notes.push('module edges aggregate file-level dependencies; counts are edge counts');
     } else {
-      const normalized = normalizeTargetPath(projectRoot, target);
-      const all = readDependencies(store, { limit: 20000 });
       const styleOnly = type === 'style';
-      for (const dependency of all) {
-        if (styleOnly && !dependency.depType.startsWith('style-')) continue;
-        const sourceMatches =
-          dependency.sourceFile === normalized ||
-          dependency.sourceFile.startsWith(`${normalized}/`);
-        const targetMatches =
-          dependency.targetFile === normalized ||
-          (dependency.targetFile ?? '').startsWith(`${normalized}/`);
-        if (reverse ? !targetMatches : !sourceMatches) continue;
-        items.push(dependencyItem(root.rootId, dependency));
+      const all = readDependencies(store, { limit: 20000 });
+      const candidates = targetPathCandidates(projectRoot, target, cwd);
+      const collect = (normalized: string): DependencyItem[] => {
+        const matched: DependencyItem[] = [];
+        for (const dependency of all) {
+          if (styleOnly && !dependency.depType.startsWith('style-')) continue;
+          const sourceMatches =
+            dependency.sourceFile === normalized ||
+            dependency.sourceFile.startsWith(`${normalized}/`);
+          const targetMatches =
+            dependency.targetFile === normalized ||
+            (dependency.targetFile ?? '').startsWith(`${normalized}/`);
+          if (reverse ? !targetMatches : !sourceMatches) continue;
+          matched.push(dependencyItem(root.rootId, dependency));
+        }
+        return matched;
+      };
+      let normalized = candidates[0]?.path ?? target;
+      for (const candidate of candidates) {
+        const matched = collect(candidate.path);
+        if (matched.length === 0) continue;
+        normalized = candidate.path;
+        items.push(...matched);
+        if (candidate.basis === 'cwd') {
+          notes.push(
+            `path-basis: resolved "${target}" relative to the current directory (${cwd.replaceAll('\\', '/')}); project-root form "${candidates[0]?.path ?? ''}" matched nothing`,
+          );
+        }
+        break;
       }
       if (items.some((item) => item.isCrossRoot === true)) {
         notes.push(
@@ -1140,6 +1162,13 @@ function analyzeDepsForRoot(
         );
       }
       if (items.length === 0) {
+        if (candidates.length > 1) {
+          notes.push(
+            `path-basis: tried ${candidates
+              .map((candidate) => `"${candidate.path}" (${candidate.basis})`)
+              .join(' and ')}`,
+          );
+        }
         if (styleOnly) {
           notes.push(
             `no style dependency matched ${normalized}; check alias-unresolved, ignored and not-covered`,
@@ -1215,6 +1244,7 @@ export async function queryDependencies(
   for (const root of selection.roots) {
     const analysis = analyzeDepsForRoot(
       options.projectRoot,
+      options.cwd,
       root,
       target,
       type,

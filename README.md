@@ -123,6 +123,12 @@ nex search trim --path "src/utils/**" --type fn
 ```
 
 - 查询不指定 `--root` / `--roots` 时默认全部 root，结果按 root 分组；`--root ui` 只看一个 root。
+- 组件库的 `package.json` 若把 `exports` 指向 `dist/`，源码入口需要在配置里显式声明，否则该 root 的 API Surface 为 0 条。这不是静默失败：`nex status` / `nex doctor` 会告警并打印可复制片段；`nex api-snapshot` 会拒绝写入空基线。
+  ```json
+  { "roots": { "ui": { "surface": { "entries": ["src/index.ts"] } } } }
+  ```
+  `entries` 相对所属 root（不是项目根）；详见 [`docs/06-api-surface.md`](docs/06-api-surface.md) §6.1.2。
+- 查询目标路径先按项目根解析，未命中再按当前目录解析；从子包内执行 `nex deps src/x.ts` 与在仓库根执行 `nex deps packages/ui/src/x.ts` 等价（见 [`docs/11-cli.md`](docs/11-cli.md) §0.1.3）。
 - `experimental.fileFastPath` 是默认关闭的实验开关；开启后切换配置的第一次 `update` 仍需一次全量重建。
 - 同时存在 `.json` 与 `.ts` 配置、或 `.ts` 配置未授权时报 E17 / E18；默认不执行配置文件。
 
@@ -137,6 +143,7 @@ nex search trim --path "src/utils/**" --type fn
 ## 边界
 
 - 支持 TypeScript、TSX、Vue 3 SFC、JSON 与常见配置文件；CSS/SCSS/Less 只做文件级依赖，不做选择器。
+- 跨 root 只承认"已声明依赖 + `exports` 可解析"的边（`docs/05` §5.7）；通过 `tsconfig paths` 等绕过 `exports` 的消费方**不会**并入影响面，但会作为 `multi-root / package-boundary-consumer` 盲区报告并抬高风险。`nex references` 遇到跨 root 同名符号会标注"多个身份、计数是求和"。
 - 静态调用图覆盖 TS/TSX 与 Vue `<script>` / `<script setup>`；Vue 模板表达式（事件绑定、插值、`v-*`）不产调用边，并作为盲区声明。
 - 不做 IDE、不做 LSP、不做运行时探针、不做代码生成或自动修复。
 - “零漏报”只适用于 `certain` 关系，且只在覆盖完整、分析成功的文件上成立；**“未发现引用”不等于“确认不存在引用”**。
@@ -155,6 +162,7 @@ npm test               # Vitest
 npm run lint
 npm run format:check
 npm run gate:incremental
+npm run gate:dogfood    # 真实组件库 + 文档站夹具的发布门禁
 npm run perf
 ```
 

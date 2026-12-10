@@ -46,3 +46,46 @@ export function sortByPath<T>(items: readonly T[], key: (item: T) => string): T[
 export function capitalize(value: string): string {
   return value.length === 0 ? value : value[0]?.toUpperCase() + value.slice(1);
 }
+
+export type TargetPathBasis = 'project-root' | 'cwd' | 'raw';
+
+export interface TargetPathCandidate {
+  /** Project-relative POSIX path (or the raw input when it lies outside). */
+  path: string;
+  basis: TargetPathBasis;
+}
+
+/**
+ * Candidate readings of a user-supplied target path, in priority order:
+ * project-root relative first (the documented contract, docs/11-cli.md), then
+ * cwd relative (what a terminal inside a sub-package intuitively means). The
+ * caller picks the first candidate that is actually covered by the index, so
+ * both `nex deps packages/ui/src/x.ts` from the root and `nex deps src/x.ts`
+ * from `packages/ui` resolve, and the chosen basis is reported.
+ */
+export function targetPathCandidates(
+  projectRoot: string,
+  target: string,
+  cwd: string = process.cwd(),
+): TargetPathCandidate[] {
+  const trimmed = target.trim();
+  if (trimmed === '') return [];
+  if (isAbsolutePathLike(trimmed)) {
+    return isInside(projectRoot, trimmed)
+      ? [{ path: relativePosix(projectRoot, trimmed), basis: 'project-root' }]
+      : [{ path: toPosix(trimmed), basis: 'raw' }];
+  }
+  const candidates: TargetPathCandidate[] = [];
+  const fromRoot = relativePosix(projectRoot, path.resolve(projectRoot, trimmed));
+  if (isInside(projectRoot, path.resolve(projectRoot, trimmed))) {
+    candidates.push({ path: fromRoot, basis: 'project-root' });
+  }
+  const fromCwd = relativePosix(projectRoot, path.resolve(cwd, trimmed));
+  if (isInside(projectRoot, path.resolve(cwd, trimmed)) && fromCwd !== fromRoot) {
+    candidates.push({ path: fromCwd, basis: 'cwd' });
+  }
+  if (candidates.length === 0) {
+    candidates.push({ path: toPosix(trimmed).replace(/^\.\//, ''), basis: 'raw' });
+  }
+  return candidates;
+}

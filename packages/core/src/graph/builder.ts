@@ -93,6 +93,7 @@ export function buildGraph(input: GraphBuildInput): GraphBuildResult {
     compilerOptions: input.program.getCompilerOptions(),
     scannedPaths,
     styleExtensions,
+    crossRoot: input.crossRoot,
   });
   const style = extractStyleDependencies({
     projectRoot: input.projectRoot,
@@ -180,7 +181,7 @@ export function buildGraph(input: GraphBuildInput): GraphBuildResult {
     stats: {
       dynamicImports: tsDependencies.dynamicImports + vueScriptDependencies.dynamicImports,
       unresolvedDependencies: tsDependencies.unresolved + vueScriptDependencies.unresolved,
-      crossRootEdges: tsDependencies.crossRootEdges,
+      crossRootEdges: tsDependencies.crossRootEdges + vueScriptDependencies.crossRootEdges,
       calls: calls.byResolution,
       style,
     },

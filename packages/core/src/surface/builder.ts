@@ -546,6 +546,14 @@ export function buildSurface(input: BuildSurfaceInput): SurfaceRootSnapshot {
     tagsBySymbolFromGroups(groups),
   );
   const entries = publicEntries.sort(compareSurfaceEntries);
+  if (entries.length === 0 && packageExports.hasExports && input.config.entries.length === 0) {
+    const conventional = ['src/index.ts', 'src/index.tsx', 'src/main.ts', 'index.ts'].find((file) =>
+      input.files.includes(file),
+    );
+    warnings.push(
+      `API Surface is empty: package.json "exports" points at build output and no target is indexed (${packageExports.warnings[0] ?? 'no resolvable target'}). Point the Surface at source instead, e.g. .nexus/nexus.config.json -> roots["${input.rootId}"].surface.entries: ["${conventional ?? 'src/index.ts'}"] (root-relative), then rebuild`,
+    );
+  }
   const internal = [...internalById.values()].sort(compareInternal);
   const opaqueRecords = [...opaque.values()].sort(compareOpaque);
   const surfaceHash = `sh_${sha256Base32(

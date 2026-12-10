@@ -7,6 +7,7 @@ import type { ScannedFile } from '../discovery/scan.js';
 import { ANALYZER_VERSION } from '../index/analyzer.js';
 import { isInside, relativePosix, toPosix } from '../util/paths.js';
 import type { CrossRootResolver } from './cross-root.js';
+import { splitSpecifier } from './cross-root.js';
 
 export const PACKAGE_BOUNDARY_ANALYZER_VERSION = 'package-boundary@1';
 
@@ -374,12 +375,15 @@ export interface VueScriptDependencyInput {
   compilerOptions: ts.CompilerOptions;
   scannedPaths: ReadonlySet<string>;
   styleExtensions: ReadonlySet<string>;
+  /** Resolves bare workspace-package specifiers (docs/05 5.7). */
+  crossRoot?: CrossRootResolver | null;
 }
 
 export interface VueScriptDependencyResult {
   dependencies: DependencyRecord[];
   unresolved: number;
   dynamicImports: number;
+  crossRootEdges: number;
 }
 
 interface ScriptRegion {
@@ -419,6 +423,7 @@ export function extractVueScriptDependencies(
   const dependencies: DependencyRecord[] = [];
   let unresolved = 0;
   let dynamicImports = 0;
+  let crossRootEdges = 0;
 
   for (const file of input.vueFiles) {
     let source: string;
@@ -487,7 +492,10 @@ export function extractVueScriptDependencies(
       for (const raw of collected) {
         if (isStyleSpecifier(raw.specifier, input.styleExtensions)) continue;
         if (raw.dynamic) dynamicImports += 1;
-        const absoluteScript = path.join(input.rootAbs, file.path);
+        // `file.path` is project-relative; under a nested root
+        // (`rootPath !== '.'`) joining it with `rootAbs` prefixes the root twice
+        // and every `<script>` import fails to resolve (docs/24 §24.4).
+        const absoluteScript = file.absolutePath;
         const resolved = ts.resolveModuleName(
           raw.specifier,
           absoluteScript,
@@ -539,6 +547,41 @@ export function extractVueScriptDependencies(
             continue;
           }
         }
+        // A bare specifier that names a workspace package is a cross-root edge,
+        // not an external library. Without this branch the edge is silently
+        // dropped (`!isRelative` below) because the target lives outside this
+        // root's scan set — the component-library + docs-site case in docs/05 5.7.
+        const crossSplit = splitSpecifier(raw.specifier);
+        const crossRoot =
+          crossSplit !== null && input.crossRoot?.hasPackage(crossSplit.packageName) === true
+            ? input.crossRoot.resolve(raw.specifier)
+            : null;
+        if (crossRoot !== null) {
+          if (crossRoot.relationClass === 'certain') crossRootEdges += 1;
+          else unresolved += 1;
+          dependencies.push({
+            sourceFile: file.path,
+            targetFile: crossRoot.targetFile,
+            sourceRootId: input.rootId,
+            targetRootId: crossRoot.targetRootId,
+            isCrossRoot: true,
+            depType: 'cross-package',
+            specifier: raw.specifier,
+            relationClass: crossRoot.relationClass,
+            confidence: crossRoot.confidence,
+            analysisEngine: 'vue-script',
+            line: position.line,
+            col: position.col,
+            unresolvedReason: crossRoot.unresolvedReason,
+            evidence: {
+              sourceOfTruth: 'package-boundary',
+              analysisVersion: PACKAGE_BOUNDARY_ANALYZER_VERSION,
+              constraints: ['declared-dependency', 'exports-resolved'],
+              missReason: crossRoot.unresolvedReason,
+            },
+          });
+          continue;
+        }
         if (!isRelative) continue;
         unresolved += 1;
         dependencies.push({
@@ -560,5 +603,5 @@ export function extractVueScriptDependencies(
       }
     }
   }
-  return { dependencies, unresolved, dynamicImports };
+  return { dependencies, unresolved, dynamicImports, crossRootEdges };
 }

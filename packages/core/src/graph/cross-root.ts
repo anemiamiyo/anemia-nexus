@@ -161,6 +161,11 @@ export class CrossRootResolver {
     }
   }
 
+  /** True when a selected root publishes this package name. */
+  hasPackage(packageName: string): boolean {
+    return this.rootsByPackage.has(packageName);
+  }
+
   resolve(specifier: string): CrossRootResolution | null {
     const split = splitSpecifier(specifier);
     if (split === null) return null;

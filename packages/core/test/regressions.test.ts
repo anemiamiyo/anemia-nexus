@@ -193,6 +193,55 @@ describe('impact root ownership (P1-4)', () => {
   }, 240_000);
 });
 
+describe('cross-root consumers (docs/10 10.1)', () => {
+  it('reports sibling-root consumers that the cross-root contract keeps out of the graph', async () => {
+    const directory = project('F14-multi-root', 'reg-cross-consumer');
+    await initProject(directory, { skipTypecheck: true });
+    const loaded = await loadConfig({ projectRoot: directory });
+    const build = await buildWorkspace({ projectRoot: directory, loadedConfig: loaded });
+    expect(build.failedRoots).toEqual([]);
+
+    const result = await analyzeImpact({
+      projectRoot: directory,
+      cwd: directory,
+      roots: 'all',
+      target: 'packages/ui/src/button.ts',
+    });
+    const report = result.reports[0];
+    expect(report?.rootId).toBe('f14-ui');
+    expect(report?.risk.level).toBe('High');
+    expect(
+      report?.risk.reasons.some((reason) => reason.rule === 'cross-root-unresolved-consumer'),
+    ).toBe(true);
+    const blindSpot = report?.blindSpots.find(
+      (entry) => entry.missReason === 'package-boundary-consumer',
+    );
+    expect(blindSpot?.category).toBe('multi-root');
+    expect(blindSpot?.affectedFiles).toBe(1);
+    expect(blindSpot?.sample).toContain('packages/app/src/main.ts');
+  }, 240_000);
+
+  it('does not present the sum of same-name symbols across roots as one reference count', async () => {
+    const directory = project('F25-same-name', 'reg-cross-refs');
+    await initProject(directory, { skipTypecheck: true });
+    const loaded = await loadConfig({ projectRoot: directory });
+    const build = await buildWorkspace({ projectRoot: directory, loadedConfig: loaded });
+    expect(build.failedRoots).toEqual([]);
+
+    const refs = await queryReferences(
+      { projectRoot: directory, cwd: directory, roots: 'all' },
+      'Widget',
+      true,
+    );
+    expect(refs.envelope.byRoot?.length ?? 0).toBe(2);
+    expect(
+      refs.envelope.notes.some((note) =>
+        note.includes('matched 2 distinct Symbol identities named "Widget"'),
+      ),
+    ).toBe(true);
+  }, 240_000);
+});
+
 describe('Surface degradation visibility (P1-5)', () => {
   it('surfaces empty-Surface reasons in status/doctor and refuses an empty baseline', async () => {
     const directory = project('F07-api-surface', 'reg-surface-degraded');

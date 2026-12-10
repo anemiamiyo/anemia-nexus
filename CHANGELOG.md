@@ -25,6 +25,21 @@
 - 新增 `tools/perf/fastpath.mjs`；`docs/24-implementation-status.md` §24.4 第 16 条与 §24.5 登记；新增 `docs/phase-09-file-fastpath-report.md`。
 - 删除不再保留的验证产物与过时文档：`phase00/`、`.nexus/debug/`、`.nexus/test-tmp/`、`docs/perf/`、`docs/phase-08-multi-root-parallel-build-report.md`、`docs/architecture-issue-report-2026-12-10.md`、`docs/release/0.1.0-preview.md`；结论保留在 `docs/24` 与 git 历史。
 
+### 修复（发版前，2026-12-10）
+
+- **嵌套 root 下 Vue `<script>` 依赖全部 `not-found`**：`extractVueScriptDependencies` 用 `path.join(rootAbs, file.path)` 拼绝对路径，而 `ScannedFile.path` 是项目相对路径，`rootPath !== '.'` 时前缀被拼两次。改用 `file.absolutePath` 后 dogfood 仓库 `vue-script` 边由 119 条全部 unresolved 变为 119 条 `certain/typed`。新增 `F23-vue-script-subroot` 回归夹具（F20 的 root 就是项目根，掩盖了该缺陷）。
+- **跨 root 消费方不计入风险**：`impact` 现在扫描兄弟 root 中导入本包名（`splitSpecifier`）的依赖，输出 `multi-root / package-boundary-consumer` 盲区；存在无法解析的消费方时按 `docs/10` §10.1 抬到 High，全部可解析时抬到 Medium。这些文件仍不并入影响面（`docs/05` §5.7）。
+- **`.vue` `<script>` 对 workspace 包的裸导入被静默丢弃**：此前只处理相对 specifier，`isRelative === false` 直接 `continue`。现在走 `CrossRootResolver`（仅当包名对应已索引 root），产出 `package-boundary` 行并计入 `crossRootEdges`；不把普通外部依赖（`vue` 等）变成噪声。
+- **`references` 跨 root 同名符号计数口径**：命中多个 `symbolId` 时输出 `matched N distinct Symbol identities` note，明确 `counts.total` 是求和而非单一符号引用数。
+- **`deps` / `impact` 的 cwd 相对目标失效**：新增 `targetPathCandidates`（项目根优先 → cwd 兜底 → 绝对路径），取第一个被索引命中的候选；使用 cwd 时输出 `path-basis` note，错误证据给出全部候选。
+- **`exports` 指向 `dist/` 时 Surface 为 0 条**：0 条且由构建产物导致时，`surface.warnings` 直接给出可复制的 `roots["<rootId>"].surface.entries` 配置；通配子路径零匹配也告警。不改变证据来源与 `surfaceHash` 语义（自动回退留待评审）。
+
+### 测试与文档（发版前）
+
+- 新增夹具 `F23-vue-script-subroot`、`F24-dist-exports`、`F25-same-name` 及对应测试（嵌套 root 的 `.vue` 依赖与 cwd 目标、dist exports 诊断与配置恢复、跨 root 消费方风险与同名符号计数）。
+- 新增 `npm run gate:dogfood`（`tools/dogfood/verify.mjs`）：在真实 dogfood 仓库副本上断言 Surface 恢复、`.vue` `<script>` 依赖零 not-found、跨 root 消费风险、同名身份计数，共 8 项。
+- 更新 `docs/06` §6.1.2（构建产物布局与 Surface 入口）、`docs/11` §0.1.3（路径基准与跨 root 消费方）、`README.md`、`docs/24` §24.2 第 12 条与 §24.5。
+
 ## 0.1.3 — 2026-12-10（Vue `<script>` 调用图）
 
 ### 新增

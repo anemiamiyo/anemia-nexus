@@ -26,8 +26,13 @@ describe('root typecheck gate', () => {
   });
 
   it('selects the Vue root during init instead of aborting with E15', async () => {
+    // runInit writes `.nexus/nexus.config.json` by default, so it must run on a
+    // copy: mutating the checked-in fixture made the second local run fail with
+    // "configuration already exists".
+    const directory = makeProject('F05-vue-sfc', 'typecheck-init');
+    directories.push(directory);
     const plan = await runInit({
-      projectRoot: F05,
+      projectRoot: directory,
       roots: 'all',
       nonInteractive: true,
       yes: true,

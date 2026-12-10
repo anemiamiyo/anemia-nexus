@@ -165,6 +165,7 @@ export function parsePackageExports(
         const starIndex = pattern.indexOf('*');
         const prefix = starIndex === -1 ? pattern : pattern.slice(0, starIndex);
         const suffix = starIndex === -1 ? '' : pattern.slice(starIndex + 1);
+        const before = targets.length;
         for (const file of files) {
           if (!file.startsWith(prefix) || !file.endsWith(suffix)) continue;
           const end = suffix === '' ? file.length : file.length - suffix.length;
@@ -179,6 +180,11 @@ export function parsePackageExports(
             file,
             condition: rawTarget.condition,
           });
+        }
+        if (targets.length === before) {
+          warnings.push(
+            `exports wildcard matched no indexed file: ${subpath} -> ${rawTarget.target}`,
+          );
         }
         continue;
       }

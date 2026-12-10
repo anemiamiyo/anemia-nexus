@@ -1,0 +1,6 @@
+{
+  "name": "@f23/app",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module"
+}

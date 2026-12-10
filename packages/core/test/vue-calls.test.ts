@@ -302,3 +302,63 @@ describe('Vue <script> call graph (docs/08 8.1, docs/24 §24.4)', () => {
     },
   );
 });
+
+describe('Vue <script> dependencies under a nested root (F23)', () => {
+  it(
+    'resolves .vue and .ts script imports when the root is not the project root',
+    { timeout: 180_000 },
+    async () => {
+      const fixture = await indexFixture('F23-vue-script-subroot', 'f23-vue-subroot');
+      directories.push(fixture.directory);
+      expect(fixture.build.failedRoots).toEqual([]);
+      expect(fixture.loaded.config?.workspaces.roots).toHaveLength(1);
+
+      const deps = await queryDependencies(
+        { projectRoot: fixture.directory, cwd: fixture.directory, rootId: fixture.rootId },
+        'packages/app/src/App.vue',
+        'file',
+        false,
+      );
+      const edges = deps.envelope.items
+        .map(
+          (item) =>
+            `${item.specifier} -> ${item.targetFile ?? '-'} ${item.relationClass}/${item.confidence}`,
+        )
+        .sort();
+      expect(edges).toEqual([
+        './Child.vue -> packages/app/src/Child.vue certain/typed',
+        './math -> packages/app/src/math.ts certain/typed',
+      ]);
+      expect(
+        deps.envelope.items.every((item) => item.unresolvedReason === null),
+        `unexpected unresolved vue-script edges: ${JSON.stringify(
+          deps.envelope.items.map((item) => [item.specifier, item.unresolvedReason]),
+        )}`,
+      ).toBe(true);
+    },
+  );
+
+  it('accepts a cwd-relative target from inside a nested root', { timeout: 180_000 }, async () => {
+    const fixture = await indexFixture('F23-vue-script-subroot', 'f23-cwd');
+    directories.push(fixture.directory);
+    const cwd = path.join(fixture.directory, 'packages', 'app');
+
+    const deps = await queryDependencies(
+      { projectRoot: fixture.directory, cwd, rootId: fixture.rootId },
+      'src/App.vue',
+      'file',
+      false,
+    );
+    expect(deps.envelope.items).toHaveLength(2);
+    expect(deps.envelope.notes.some((note) => note.startsWith('path-basis'))).toBe(true);
+
+    const impact = await analyzeImpact({
+      projectRoot: fixture.directory,
+      cwd,
+      rootId: fixture.rootId,
+      target: 'src/App.vue',
+    });
+    expect(impact.reports).toHaveLength(1);
+    expect(impact.reports[0]?.target.filePath).toBe('packages/app/src/App.vue');
+  });
+});

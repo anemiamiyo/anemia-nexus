@@ -50,6 +50,44 @@ manual-override > package-exports > explicit-entry > barrel-derived > internal
 
 规则：`isTypeOnly = true` 的符号删除时，属于 **breaking**（对 TS 消费方是类型级破坏）；`runtimePresent = false` 但被 `import { x }`（非 `import type`）使用，属于**消费方代码问题**，工具只报告不改。api-diff 必须同时输出"类型级差分"与"运行时级差分"两栏，不得只给一个"导出消失"。
 
+### 6.1.2 构建产物布局与 Surface 入口（发版前修复，2026-12-10）
+
+组件库把 `exports` 指向构建产物是常见布局：
+
+```json
+{
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./components/*": { "types": "./dist/components/*/index.d.ts" }
+  }
+}
+```
+
+索引不收录 `dist/`，因此该 root 的 API Surface 默认为 **0 条**。这不是静默错误：`nex status` / `nex doctor` / `nex build` 会明确告警，并给出可直接复制的修复建议：
+
+```text
+surface: warn 0 public entries; exports target is not indexed: . -> ./dist/index.d.ts
+API Surface is empty: package.json "exports" points at build output and no target is indexed (...).
+Point the Surface at source instead, e.g. .nexus/nexus.config.json -> roots["ui"].surface.entries: ["src/index.ts"]
+```
+
+处理方式是在配置中显式声明源码入口：
+
+```json
+{
+  "roots": {
+    "ui": { "surface": { "entries": ["src/index.ts"] } }
+  }
+}
+```
+
+规则：
+
+1. `surface.entries` 的路径相对**所属 root**（上例中 `ui` 的 root 目录），不是项目根；嵌套 root 也不写 `packages/ui/...` 前缀。
+2. 通配子路径（`"./components/*"`）在所有已索引文件都不匹配时同样告警（`exports wildcard matched no indexed file`），不静默跳过。
+3. 0 条时 `nex api-snapshot` 拒绝写入基线（E19），避免把空 Surface 固化成"绿色差分"。
+4. 本版**不做**自动回退到 `source` / `types`：自动猜测会改变 `evidenceSource`，而它进入 `surfaceHash`（6.3），等于未经评审的契约变更。若要提供，应按 20 章评审后以显式开关（如 `surface.resolveBuildOutput`）落地，并把解析方式写入条目证据。
+
 ## 6.2 Surface 条目
 
 每条至少包含：

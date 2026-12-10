@@ -13,6 +13,7 @@ import type { RootStatus } from '../status.js';
 import type { LoadedConfig } from '../config/load.js';
 import type { SurfaceDiff, SurfaceEntry } from '../surface/types.js';
 import { nexusError } from '../errors.js';
+import { splitSpecifier } from '../graph/cross-root.js';
 import { prepareContext, selectScope, type QueryOptions } from '../query/service.js';
 import { selectSymbolMatch } from '../query/symbol-select.js';
 import { databasePath, manifestPath, readManifest } from '../store/manifest.js';
@@ -32,6 +33,7 @@ import {
 } from '../store/read.js';
 import { readSurface } from '../surface/store.js';
 import { buildSurfaceLookup, diffCurrentSurface } from '../surface/service.js';
+import { targetPathCandidates } from '../util/paths.js';
 import { findRelatedDocs, type DocMatch } from './docs.js';
 
 export type ImpactTargetKind = 'file' | 'symbol' | 'style';
@@ -153,15 +155,6 @@ const MAX_ITEMS = 2000;
 const MAX_DEPTH = 10;
 const STYLE_EXTENSIONS = new Set(['.css', '.scss', '.less']);
 
-function normalizeTargetPath(projectRoot: string, target: string): string {
-  const absolute = path.resolve(projectRoot, target);
-  const relative = path.relative(projectRoot, absolute);
-  if (!relative.startsWith('..') && !path.isAbsolute(relative)) {
-    return relative.replaceAll('\\', '/');
-  }
-  return target.replaceAll('\\', '/').replace(/^\.\//, '');
-}
-
 function isStylePath(filePath: string): boolean {
   return STYLE_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
@@ -250,29 +243,46 @@ function resolveTarget(
       suggestion: 'Run `nex impact <file>` or `nex impact --symbol <name>`.',
     });
   }
-  const normalized = normalizeTargetPath(projectRoot, raw);
-  if (isStylePath(normalized)) return fileTarget(rootId, normalized, 'style');
+  const candidates = targetPathCandidates(projectRoot, raw, options.cwd);
+  const normalized = candidates[0]?.path ?? raw;
+  const styleCandidate = candidates.find((candidate) => isStylePath(candidate.path));
+  if (styleCandidate !== undefined) return fileTarget(rootId, styleCandidate.path, 'style');
   const pathLike =
     raw.includes('/') ||
     raw.includes('\\') ||
     raw.startsWith('.') ||
     /\.(ts|tsx|js|jsx|mjs|cjs|vue)$/i.test(raw);
+  const coveredCandidate = candidates.find((candidate) => fileCovered(store, candidate.path));
   if (pathLike) {
     // A path-shaped target must exist in *this* root's index; otherwise a
     // multi-root walk analyses the same file once per root and reports a risk
     // for roots that do not own it (docs/10-impact-analysis.md 10.1).
-    if (fileCovered(store, normalized)) return fileTarget(rootId, normalized, 'file');
+    if (coveredCandidate !== undefined) {
+      return fileTarget(rootId, coveredCandidate.path, 'file');
+    }
     if (strict) {
       throw nexusError('E05', 'impact target does not exist', {
         reason: `${normalized} is not covered by root ${rootId}`,
-        suggestion: 'Check the root set or pass the path relative to the project root.',
-        evidence: { rootId, covered: false },
+        suggestion:
+          candidates.length > 1
+            ? `Tried ${candidates
+                .map((candidate) => `"${candidate.path}" (${candidate.basis})`)
+                .join(' and ')}; check the root set or pass a project-root-relative path.`
+            : 'Check the root set or pass the path relative to the project root.',
+        evidence: {
+          rootId,
+          covered: false,
+          candidates: candidates.map((candidate) => ({
+            path: candidate.path,
+            basis: candidate.basis,
+          })),
+        },
       });
     }
     return null;
   }
-  if (fileCovered(store, normalized)) {
-    return fileTarget(rootId, normalized, 'file');
+  if (coveredCandidate !== undefined) {
+    return fileTarget(rootId, coveredCandidate.path, 'file');
   }
   try {
     return symbolTarget(rootId, resolveSymbol(store, raw));
@@ -382,6 +392,70 @@ interface RootContext {
   includeTemplate: boolean;
   projectRoot: string;
   base: string | null;
+  /** Consumers of this root's package living in sibling roots (docs/10 §10.1). */
+  crossRootConsumers: CrossRootConsumerGroup[] | null;
+}
+
+/**
+ * A sibling root that imports this root's package. Cross-root edges are never
+ * expanded by design (docs/05 §5.7), so the impact graph cannot walk into the
+ * consumer root; instead we report the consumers and let the risk level reflect
+ * the fact that they are outside the counted set.
+ */
+interface CrossRootConsumerGroup {
+  consumerRootId: string;
+  files: number;
+  unresolvedFiles: number;
+  sample: string[];
+}
+
+function collectCrossRootConsumers(
+  projectRoot: string,
+  roots: readonly RootStatus[],
+): Map<string, CrossRootConsumerGroup[]> {
+  const byPackage = new Map<string, RootStatus>();
+  for (const root of roots) {
+    if (root.packageName === null) continue;
+    if (!byPackage.has(root.packageName)) byPackage.set(root.packageName, root);
+  }
+  const consumers = new Map<string, CrossRootConsumerGroup[]>();
+  if (byPackage.size === 0) return consumers;
+  for (const consumerRoot of roots) {
+    const store = openReadStore(databasePath(projectRoot, consumerRoot.rootId));
+    if (store === null) continue;
+    try {
+      const groups = new Map<string, { all: Set<string>; unresolved: Set<string> }>();
+      for (const dependency of readDependencies(store, { limit: 20000 })) {
+        if (dependency.specifier === null) continue;
+        const split = splitSpecifier(dependency.specifier);
+        if (split === null) continue;
+        const producer = byPackage.get(split.packageName);
+        if (producer === undefined || producer.rootId === consumerRoot.rootId) continue;
+        const entry = groups.get(producer.rootId) ?? {
+          all: new Set<string>(),
+          unresolved: new Set<string>(),
+        };
+        entry.all.add(dependency.sourceFile);
+        if (dependency.relationClass !== 'certain' || !dependency.isCrossRoot) {
+          entry.unresolved.add(dependency.sourceFile);
+        }
+        groups.set(producer.rootId, entry);
+      }
+      for (const [producerRootId, entry] of groups) {
+        const list = consumers.get(producerRootId) ?? [];
+        list.push({
+          consumerRootId: consumerRoot.rootId,
+          files: entry.all.size,
+          unresolvedFiles: entry.unresolved.size,
+          sample: [...entry.all].slice(0, 10).sort(),
+        });
+        consumers.set(producerRootId, list);
+      }
+    } finally {
+      store.db.close();
+    }
+  }
+  return consumers;
 }
 
 type DependencyLike = {
@@ -847,6 +921,12 @@ function analyzeRootImpact(
   const unresolvedConsumers = allItems.filter(
     (item) => item.relationClass === 'dynamic-unresolved',
   ).length;
+  const crossRootConsumers = context.crossRootConsumers ?? [];
+  const crossRootFiles = crossRootConsumers.reduce((total, group) => total + group.files, 0);
+  const crossRootUnresolvedFiles = crossRootConsumers.reduce(
+    (total, group) => total + group.unresolvedFiles,
+    0,
+  );
   const blindSpots = [
     ...baseBlindSpots,
     ...targetedBlindSpots({
@@ -858,6 +938,21 @@ function analyzeRootImpact(
       affectedSymbols: impactFanout,
     }),
   ];
+  if (crossRootFiles > 0) {
+    blindSpots.push({
+      category: 'multi-root',
+      missReason: 'package-boundary-consumer',
+      affectedFiles: crossRootFiles,
+      potentiallyAffectedSymbols: null,
+      estimateMethod: `${crossRootConsumers.length} sibling root(s) import ${root.packageName ?? 'this package'}; cross-root edges are not expanded (docs/05 5.7), so their files stay outside the affected set`,
+      manualCheckHint: `nex deps --root ${crossRootConsumers[0]?.consumerRootId ?? '<consumer>'} <file>  # inspect the consumer edge`,
+      sample: crossRootConsumers
+        .flatMap((group) => group.sample)
+        .slice(0, 10)
+        .sort(),
+      sourceQuery: 'nex deps --reverse',
+    });
+  }
 
   const reasons: ImpactRiskReason[] = [];
   let level: ImpactRisk['level'] = 'Low';
@@ -903,6 +998,24 @@ function analyzeRootImpact(
       rule: 'unresolved-consumer',
       detail: `${unresolvedConsumers} affected relation(s) are dynamic-unresolved and cannot be bounded statically`,
     });
+  }
+  if (crossRootFiles > 0) {
+    const consumerRoots = [...new Set(crossRootConsumers.map((group) => group.consumerRootId))];
+    if (crossRootUnresolvedFiles > 0) {
+      raise('High');
+      reasons.push({
+        rule: 'cross-root-unresolved-consumer',
+        detail: `${crossRootUnresolvedFiles} file(s) in ${consumerRoots.join(', ')} import ${root.packageName ?? 'this package'} without a resolvable package-boundary edge; they are not part of the affected set (docs/10 10.1)`,
+        file: crossRootConsumers[0]?.sample[0],
+      });
+    } else {
+      raise('Medium');
+      reasons.push({
+        rule: 'cross-root-consumer',
+        detail: `${crossRootFiles} file(s) in ${consumerRoots.join(', ')} import ${root.packageName ?? 'this package'} through a resolvable package boundary; cross-root edges are not expanded (docs/05 5.7), so they are reported but not counted`,
+        file: crossRootConsumers[0]?.sample[0],
+      });
+    }
   }
   if (modules.length > 1) {
     raise('Medium');
@@ -1011,6 +1124,7 @@ export async function analyzeImpact(options: ImpactOptions): Promise<ImpactResul
   const reports: RootImpactReport[] = [];
   const notes: string[] = [];
   const strict = selection.roots.length === 1;
+  const crossRootConsumers = collectCrossRootConsumers(options.projectRoot, context.roots);
   for (const root of selection.roots) {
     const store = openReadStore(databasePath(options.projectRoot, root.rootId));
     if (store === null) {
@@ -1036,6 +1150,7 @@ export async function analyzeImpact(options: ImpactOptions): Promise<ImpactResul
           includeTemplate: options.includeTemplate !== false,
           projectRoot: options.projectRoot,
           base: options.base ?? null,
+          crossRootConsumers: crossRootConsumers.get(root.rootId) ?? null,
         }),
       );
     } finally {

@@ -334,3 +334,45 @@ describe('nested root surface paths', () => {
     }
   }, 240_000);
 });
+
+describe('dist build-output exports (F24)', () => {
+  it(
+    'explains how to point Surface at source and recovers once configured',
+    { timeout: 180_000 },
+    async () => {
+      const fixture = await indexFixture('F24-dist-exports', 'f24-dist');
+      try {
+        const read = readSurface(fixture.directory, fixture.rootId);
+        expect(read.error).toBeNull();
+        expect(read.surface?.entries).toHaveLength(0);
+        const warnings = read.surface?.warnings.join('\n') ?? '';
+        expect(warnings).toContain('exports target is not indexed: . -> ./dist/index.d.ts');
+        expect(warnings).toContain(
+          'exports wildcard matched no indexed file: ./components/* -> ./dist/components/*/index.d.ts',
+        );
+        expect(warnings).toContain('API Surface is empty');
+        expect(warnings).toContain(`roots["${fixture.rootId}"].surface.entries: ["src/index.ts"]`);
+
+        const configPath = path.join(fixture.directory, '.nexus', 'nexus.config.json');
+        const config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+        config.roots = { [fixture.rootId]: { surface: { entries: ['src/index.ts'] } } };
+        fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+
+        const loaded = await loadConfig({ projectRoot: fixture.directory });
+        const build = await buildWorkspace({
+          projectRoot: fixture.directory,
+          loadedConfig: loaded,
+        });
+        expect(build.failedRoots).toEqual([]);
+
+        const after = readSurface(fixture.directory, fixture.rootId);
+        expect(after.matchesManifest).toBe(true);
+        const names = (after.surface?.entries ?? []).map((entry) => entry.name).sort();
+        expect(names).toEqual(['alpha', 'beta']);
+        expect(after.surface?.warnings.join('\n') ?? '').not.toContain('API Surface is empty');
+      } finally {
+        cleanup(fixture.directory);
+      }
+    },
+  );
+});
