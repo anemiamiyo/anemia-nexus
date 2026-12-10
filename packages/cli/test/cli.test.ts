@@ -113,11 +113,11 @@ describe('lifecycle commands', () => {
     }
   });
 
-  it('init without --roots fails with E00 (exit 64) in non-interactive mode', async () => {
+  it('init defaults to all roots and requires --yes in non-interactive mode', async () => {
     const directory = makeProject('F01-reexport-chain', 'cli-init-missing');
     try {
       const result = await runCli(['init', '--non-interactive'], directory);
-      // Missing required parameter -> usage error (docs/11-cli.md 11.5/11.6).
+      // init now writes by default; non-TTY still needs --yes (docs/11-cli.md 11.6).
       expect(result.code).toBe(64);
       expect(result.stdout).toContain('E00');
       expect(fs.existsSync(path.join(directory, '.nexus', 'nexus.config.json'))).toBe(false);
@@ -126,15 +126,18 @@ describe('lifecycle commands', () => {
     }
   });
 
-  it('init requires --yes with --write-config in non-interactive mode', async () => {
-    const directory = makeProject('F01-reexport-chain', 'cli-init-yes');
+  it('init --no-write-config prints the plan without writing', async () => {
+    const directory = makeProject('F01-reexport-chain', 'cli-init-dry');
     try {
       const result = await runCli(
-        ['init', '--roots', 'all', '--write-config', '--non-interactive'],
+        ['init', '--no-write-config', '--non-interactive', '--format', 'json'],
         directory,
       );
-      expect(result.code).toBe(64);
-      expect(result.stdout).toContain('E00');
+      expect(result.code).toBe(0);
+      const payload = JSON.parse(result.stdout) as { written: boolean; selected: string[] };
+      expect(payload.written).toBe(false);
+      expect(payload.selected).toEqual(['f01-reexport-chain']);
+      expect(fs.existsSync(path.join(directory, '.nexus', 'nexus.config.json'))).toBe(false);
     } finally {
       cleanup(directory);
     }
@@ -144,16 +147,7 @@ describe('lifecycle commands', () => {
     const directory = makeProject('F01-reexport-chain', 'cli-f01');
     try {
       const init = await runCli(
-        [
-          'init',
-          '--roots',
-          'all',
-          '--write-config',
-          '--yes',
-          '--non-interactive',
-          '--format',
-          'json',
-        ],
+        ['init', '--yes', '--non-interactive', '--format', 'json'],
         directory,
       );
       expect(init.code).toBe(0);
@@ -452,8 +446,8 @@ describe('Phase 05 audit commands', () => {
       expect(result.code).toBe(0);
       expect(result.stdout).toMatch(/^\[[^\]]+\] /m);
       result = await runCli(['search', '--format', 'lines'], directory);
-      expect(result.code).toBe(64);
-      expect(result.stdout).toContain('E16');
+      expect(result.code).toBe(0);
+      expect(result.stdout).toMatch(/^\[[^\]]+\] /m);
       result = await runCli(['verify', '--dry-run', '--format', 'json'], directory);
       expect(result.code).toBe(0);
       const payload = JSON.parse(result.stdout) as { commands: unknown[] };

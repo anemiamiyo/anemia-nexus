@@ -29,7 +29,7 @@
 | `context` | 按任务生成分层上下文（支持 cursor 续读） |
 | `refresh` | 增量刷新索引（唯一可写工具，仅写 `.nexus/`） |
 
-设计原则：参数最少、幂等、可裁剪、返回必带 `coverage` 与 `staleness`。工具数量固定为 8；多根仓库不新增工具，8 个工具统一加可选 `root` / `roots` 参数；样式能力不新增工具，只在 `deps` / `impact` 的返回体增加 `styleDependents` 与 `styleCoverage`，`status` 增加 `capabilities.styleDependency`。
+设计原则：参数最少、幂等、可裁剪、返回必带 `coverage` 与 `staleness`。工具数量固定为 8；多根仓库不新增工具，8 个工具统一加可选 `root` / `roots` 参数；未指定时查询全部已建索引 root，按 root 分组返回（v1.26 起，与 CLI 一致）。样式能力不新增工具，只在 `deps` / `impact` 的返回体增加 `styleDependents` 与 `styleCoverage`，`status` 增加 `capabilities.styleDependency`。
 
 **（v1.24 新增）`status` 必含字段**：
 

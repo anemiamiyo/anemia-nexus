@@ -1,23 +1,29 @@
 # Changelog
 
-## Unreleased — 2026-12-10（窄快路径，实验性，默认关闭）
+## Unreleased — 2026-12-10（窄快路径实验开关、默认全 root、文档清理）
 
 ### 新增
 
-- **窄快路径（方案 D）**：内部环境变量 `NEXUS_FILE_FASTPATH=1` 时，单文件 `.ts` / `.tsx` 且"仅函数体内部改动、导出/签名/import/依赖不变"的 `update` 可跳过整 root SCIP：复用上一次 committed build 的派生 SCIP document，只对变更文件运行单文件 SCIP（`--cwd` 与 compilerOptions 与全量一致），TS Program、映射、调用/依赖图、Surface 与全量快照写入仍与全量构建同源。10k 行档实测墙钟约 −17%（4928 ms vs 5928 ms）。
+- **窄快路径（方案 D）**：配置 `experimental.fileFastPath: true`（或内部 `NEXUS_FILE_FASTPATH=1`）时，单文件 `.ts` / `.tsx` 且"仅函数体内部改动、导出/签名/import/依赖不变"的 `update` 可跳过整 root SCIP：复用上一次 committed build 的派生 SCIP document，只对变更文件运行单文件 SCIP（`--cwd` 与 compilerOptions 与全量一致），TS Program、映射、调用/依赖图、Surface 与全量快照写入仍与全量构建同源。10k 行档实测墙钟约 −17%（4928 ms vs 5928 ms）。配置切换后的第一次 `update` 仍做一次全量重建。
 - **自动回退与结构化日志**：任何条件不满足（多文件、新增/删除/重命名、`.d.ts`/`.json`/配置、签名或导出变化、函数体之外变化、旧内容不可得、快照不匹配、单文件 SCIP 失败、12.2 不确定等）都回退现有 root 级全量重建，并输出 `fastpath-applied`/`fastpath-fallback reason=<code>`/`fastpath-disabled` 之一；不新增 manifest 字段。
+
+### 改变
+
+- **`nex init` 默认全部 root 并写入配置**：默认 `--roots all`、默认写 `.nexus/`（`--no-write-config` 只打印，非 TTY 仍需 `--yes`）；`--write-config` 保留为隐藏兼容别名。
+- **查询默认全部 root**：CLI 查询与 MCP 8 工具在未指定 `root` / `roots` 时查询全部已建索引 root，结果按 root 分组（`scope=all`）；`--root` / `--roots` 可收窄。E16 仅用于显式指定的未知 root。该变更按负责人要求同步修订 `docs/05` §5.8.2 / §5.9、`docs/11`、`docs/14`、`docs/16`、`docs/17`、`docs/19`、`docs/20`。
 
 ### 说明
 
-- **不是文件级增量**：默认关闭（不设置该变量时行为与 0.1.3 完全一致），不承诺 P3 ≤ 2 s，P3 口径未改。
+- **不是文件级增量**：快路径默认关闭（不配置且不设置环境变量时行为与 0.1.3 完全一致），不承诺 P3 ≤ 2 s，P3 口径未改。
 - **覆盖面有限**：不含 `.vue`（含 `.vue` 的 root 也整体回退，原因是 SFC 影子 SCIP 的符号字符串绑定每次构建的临时目录）、不含 `.d.ts` / `.json` / 配置 / 样式，不含多文件与增删改名。
 - **模板调用仍为 `out-of-scope`**：`status.capabilities` 与 `deps` note 不因本次改动而变化。
 - 派生缓存位于 `.nexus/cache/fastpath/`（可随时删除，删除后只影响速度）。
 
 ### 测试与文档
 
-- 新增 `fixtures/F21-file-fastpath`、`fixtures/F22-vue-script-fastpath` 与 `packages/core/test/fastpath.test.ts`（判定器 44 项）、`fastpath-cache.test.ts`（8 项）、`fastpath-integration.test.ts`（14 项，含 12.2 十项等价、取消、多 root、默认关闭对照）。
-- 新增 `tools/perf/fastpath.mjs` 与 `docs/perf/fastpath-2026-12-10.json`；`docs/24-implementation-status.md` §24.4 第 16 条与 §24.5 登记；新增 `docs/phase-09-file-fastpath-report.md`。
+- 新增 `fixtures/F21-file-fastpath`、`fixtures/F22-vue-script-fastpath` 与 `packages/core/test/fastpath.test.ts`（判定器 44 项）、`fastpath-cache.test.ts`（8 项）、`fastpath-integration.test.ts`（15 项，含 12.2 十项等价、配置开关、取消、多 root、默认关闭对照）。
+- 新增 `tools/perf/fastpath.mjs`；`docs/24-implementation-status.md` §24.4 第 16 条与 §24.5 登记；新增 `docs/phase-09-file-fastpath-report.md`。
+- 删除不再保留的验证产物与过时文档：`phase00/`、`.nexus/debug/`、`.nexus/test-tmp/`、`docs/perf/`、`docs/phase-08-multi-root-parallel-build-report.md`、`docs/architecture-issue-report-2026-12-10.md`、`docs/release/0.1.0-preview.md`；结论保留在 `docs/24` 与 git 历史。
 
 ## 0.1.3 — 2026-12-10（Vue `<script>` 调用图）
 

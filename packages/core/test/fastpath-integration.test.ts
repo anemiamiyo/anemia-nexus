@@ -162,6 +162,24 @@ describe('narrow file fast path: flag and default behavior', () => {
     expectEquivalent(directory, reference);
   });
 
+  it('can be enabled from the JSON config without the environment variable', async () => {
+    const directory = makeProject('F21-file-fastpath', 'fp-config');
+    directories.push(directory);
+    await initProject(directory);
+    const configPath = path.join(directory, '.nexus', 'nexus.config.json');
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    config.experimental = { fileFastPath: true };
+    writeJson(configPath, config);
+    expect(fileFastPathEnabled()).toBe(false);
+    await build(directory, 'build', { trace: false });
+
+    rewrite(path.join(directory, 'src', 'core.ts'), 'return a + b;', 'return b + a;');
+    const traced = await build(directory, 'update');
+    expect(fastPathMessages(traced.events)).toContain('fastpath-applied');
+    const reference = await fullReference(directory, 'fp-config-full');
+    expectEquivalent(directory, reference);
+  });
+
   it('logs fastpath-disabled when the flag is on but the run is a full build', async () => {
     enableFastPath();
     const directory = makeProject('F21-file-fastpath', 'fp-build-mode');

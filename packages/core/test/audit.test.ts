@@ -326,7 +326,7 @@ describe('Phase 05 verify and routing', () => {
     }
   });
 
-  it('groups multi-root search by root and reports E16 at the workspace root', async () => {
+  it('groups multi-root search by root and defaults to all roots', async () => {
     const fixture = await indexFixture('F14-multi-root', 'routing');
     try {
       const grouped = await querySearch(
@@ -340,9 +340,13 @@ describe('Phase 05 verify and routing', () => {
       for (const group of grouped.envelope.byRoot ?? []) {
         expect(group.items.every((item) => item.rootId === group.rootId)).toBe(true);
       }
-      await expect(
-        querySearch({ projectRoot: fixture.directory, cwd: fixture.directory }, '', {}),
-      ).rejects.toSatisfy((error: unknown) => isNexusError(error) && error.code === 'E16');
+      const implicit = await querySearch(
+        { projectRoot: fixture.directory, cwd: fixture.directory },
+        '',
+        {},
+      );
+      expect(implicit.envelope.scope).toBe('all');
+      expect((implicit.envelope.byRoot ?? []).length).toBeGreaterThan(1);
       await expect(
         querySearch(
           { projectRoot: fixture.directory, cwd: fixture.directory, rootId: 'x', roots: 'all' },

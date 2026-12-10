@@ -10,7 +10,6 @@ import {
   querySearch,
   querySymbol,
   statusReport,
-  isNexusError,
 } from 'anemia-core';
 import { openReadStore, readReferencesTo, searchSymbols } from '../src/store/read.js';
 import { databasePath, readManifest } from '../src/store/manifest.js';
@@ -197,8 +196,10 @@ describe('multi-root isolation', () => {
         { projectRoot: directory, cwd: directory },
         'uiButton',
         {},
-      ).catch((error: unknown) => error);
-      expect(isNexusError(rootQuery) && rootQuery.code === 'E16').toBe(true);
+      );
+      expect(rootQuery.envelope.scope).toBe('all');
+      expect(rootQuery.envelope.items).toHaveLength(1);
+      expect(rootQuery.envelope.items[0]?.rootId).toBe('f04-ui');
 
       const uiCwd = path.join(directory, 'packages', 'ui');
       const uiStatus = await statusReport({ projectRoot: directory, cwd: uiCwd, self: SELF });

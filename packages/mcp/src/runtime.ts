@@ -151,9 +151,9 @@ function rootsValue(value: unknown): string | null {
 }
 
 /**
- * 5.9 / 14.1: `root` wins, then `roots`, otherwise bind the only root. A
- * multi-root workspace without an explicit scope is E16 with candidates, never
- * "pick the first".
+ * 5.9 / 14.1: `root` wins, then `roots`; without either, every indexed root is
+ * queried and results are grouped by root. This matches the CLI default and
+ * removes the former "several roots indexed" E16 dead end.
  */
 export async function resolveScope(
   runtime: RuntimeState,
@@ -182,26 +182,11 @@ export async function resolveScope(
     }
     throw nexusError('E01', 'index does not exist', {
       reason: 'no committed index and no root is indexed',
-      suggestion: 'Run `nex init --roots all --write-config --yes` then `nex build`.',
+      suggestion: 'Run `nex init --yes` then `nex build`.',
       evidence: { bootstrap: runtime.bootstrap },
     });
   }
-  if (status.roots.length > 1) {
-    throw nexusError('E16', 'workspace root is ambiguous', {
-      reason: `${status.roots.length} roots are indexed and no root/roots argument was provided`,
-      suggestion: 'Pass root <rootId> or roots ["all"] explicitly.',
-      evidence: {
-        candidates: status.roots.map((root) => ({
-          rootId: root.rootId,
-          rootPath: root.rootPath,
-          state: root.state,
-          staleness: root.staleness,
-        })),
-      },
-    });
-  }
-  const only = status.roots[0];
-  return { rootId: only?.rootId ?? null, roots: null };
+  return { rootId: null, roots: 'all' };
 }
 
 export function runtimeStatusView(

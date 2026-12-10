@@ -149,8 +149,9 @@ function workspaceText(
 }
 
 /**
- * `init` discovers roots, prints candidates, and writes only with explicit
- * confirmation (docs/11-cli.md 11.6, docs/05-data-model.md 5.8.2). It never
+ * `init` discovers roots, prints candidates, and writes `.nexus/` by default
+ * (docs/11-cli.md 11.6, docs/05-data-model.md 5.8.2). `--no-write-config` is
+ * the dry-run escape hatch; non-interactive runs still need `--yes`. It never
  * writes AGENTS.md, MCP config or .gitignore.
  */
 export async function runInit(options: InitOptions): Promise<InitResult> {
@@ -282,7 +283,9 @@ export async function runInit(options: InitOptions): Promise<InitResult> {
   const tsConfigPath = path.join(projectRoot, '.nexus', 'nexus.config.ts');
   const existingTsConfig = fs.existsSync(tsConfigPath);
   const existingConfig = fs.existsSync(configPath) || existingTsConfig;
-  const wouldWrite = options.writeConfig === true;
+  // Writing is the default: `nex init` is meant to leave a usable workspace.
+  // `--no-write-config` is the explicit dry-run escape hatch.
+  const wouldWrite = options.writeConfig !== false;
 
   const plan: InitPlan = {
     candidates: views,
@@ -297,9 +300,7 @@ export async function runInit(options: InitOptions): Promise<InitResult> {
   };
 
   if (!wouldWrite) {
-    messages.push(
-      'Dry run: pass --write-config (and --yes in non-interactive mode) to write .nexus/.',
-    );
+    messages.push('Dry run requested (--no-write-config): nothing was written.');
     return { ...plan, written: false };
   }
 
@@ -319,13 +320,13 @@ export async function runInit(options: InitOptions): Promise<InitResult> {
   if (existingConfig && options.force === true && !interactive && options.yes !== true) {
     throw nexusError('E00', 'forcing an overwrite requires --yes in non-interactive mode', {
       reason: '--force without --yes',
-      suggestion: 'nex init --write-config --force --yes',
+      suggestion: 'nex init --force --yes',
     });
   }
   if (!interactive && options.yes !== true) {
     throw nexusError('E00', 'writing configuration requires --yes in non-interactive mode', {
-      reason: '--write-config without --yes',
-      suggestion: 'nex init --write-config --yes',
+      reason: 'init writes .nexus/ by default and stdin is not a TTY',
+      suggestion: 'nex init --yes',
     });
   }
   if (interactive && options.yes !== true) {

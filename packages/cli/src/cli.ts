@@ -37,7 +37,7 @@ import {
   type StatusReport,
 } from 'anemia-core';
 import { startMcpServer } from 'anemia-mcp';
-import { Command, CommanderError } from 'commander';
+import { Command, CommanderError, Option } from 'commander';
 
 import {
   autoColor,
@@ -410,21 +410,24 @@ export function buildProgram(): Command {
   const init = addExamples(
     program
       .command('init')
-      .description('discover roots, print candidates, write .nexus/ configuration')
+      .description('discover roots and write .nexus/ configuration (default: all roots)')
       .helpGroup('Lifecycle')
-      .option('--roots <sel>', 'select roots: all or comma-separated ids')
-      .option('--write-config', 'write .nexus/ configuration')
+      .option('--roots <sel>', 'select roots: all (default) or comma-separated ids', 'all')
+      .option('--no-write-config', 'print the plan without writing .nexus/ configuration')
+      .addOption(
+        new Option('--write-config', 'compatibility alias; writing is the default').hideHelp(),
+      )
       .option('--force', 'overwrite an existing configuration')
       .option('--no-typecheck', 'skip independent tsc verification (not recommended)'),
-    ['nex init --roots all', 'nex init --roots ui,docs --write-config --yes'],
+    ['nex init', 'nex init --roots ui,docs --yes', 'nex init --no-write-config'],
   );
   init.action(async (_options, command: Command) => {
     await execute(command, async (context) => {
       const opts = command.optsWithGlobals() as Record<string, unknown>;
       const result = await runInit({
         projectRoot: context.projectRoot,
-        roots: typeof opts.roots === 'string' ? opts.roots : null,
-        writeConfig: opts.writeConfig === true,
+        roots: typeof opts.roots === 'string' ? opts.roots : 'all',
+        writeConfig: opts.writeConfig !== false,
         yes: context.yes,
         force: opts.force === true,
         nonInteractive: context.nonInteractive || process.stdin.isTTY !== true,
@@ -460,7 +463,7 @@ export function buildProgram(): Command {
           notes: messages,
           guidance: result.written
             ? ['nex build', 'nex status']
-            : ['nex init --roots all --write-config --yes'],
+            : ['nex init --yes', 'nex init --no-write-config'],
         },
         exitCode: 0,
       };
@@ -1375,7 +1378,7 @@ export function buildProgram(): Command {
       if (loaded.config === null) {
         throw nexusError('E17', 'configuration is not available', {
           reason: 'no valid .nexus/nexus.config.json',
-          suggestion: 'Run `nex init --write-config --yes` first.',
+          suggestion: 'Run `nex init --yes` first.',
         });
       }
       const result = await runVerify({

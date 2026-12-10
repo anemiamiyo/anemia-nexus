@@ -76,7 +76,7 @@ export async function refreshIndex(
   if (loaded.config === null) {
     throw nexusError('E17', 'configuration is missing', {
       reason: 'refresh cannot rebuild without .nexus/nexus.config.json',
-      suggestion: 'Run `nex init --roots all --write-config --yes` in a terminal.',
+      suggestion: 'Run `nex init --yes` in a terminal.',
     });
   }
   const timeoutMs =

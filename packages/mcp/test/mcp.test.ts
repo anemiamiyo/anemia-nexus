@@ -212,13 +212,12 @@ describe('MCP errors and scope routing', () => {
     expect(result.structuredContent).toBeUndefined();
   });
 
-  it('requires an explicit root when several roots are indexed', async () => {
+  it('defaults to all roots when several roots are indexed', async () => {
     const indexed = await indexFixture('F14-multi-root', 'mcp-multi');
     directories.push(indexed.directory);
     const harness = await connect(indexed.directory);
     const result = await call(harness, 'search', { term: 'a' });
-    expect(result.isError).toBe(true);
-    expect(text(result)).toContain('E16');
+    expect(result.isError).toBeUndefined();
     const explicit = await call(harness, 'search', { term: 'a', roots: 'all' });
     expect(explicit.isError).toBeUndefined();
   });
@@ -294,7 +293,7 @@ describe('MCP modes', () => {
     expect(status.structuredContent?.state).toBe('uninitialized');
     const onboarding = status.structuredContent?.onboarding as
       { nextCommands?: string[]; assets?: string[] } | undefined;
-    expect(onboarding?.nextCommands).toContain('nex init --roots all --write-config --yes');
+    expect(onboarding?.nextCommands).toContain('nex init --yes');
     expect(onboarding?.assets).toContain('nex print mcp-config');
     const query = await call(harness, 'search', { term: 'anything' });
     expect(query.isError).toBe(true);

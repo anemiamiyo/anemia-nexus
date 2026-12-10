@@ -69,19 +69,12 @@ function rootsContaining(
   });
 }
 
-function e16(status: StatusReport, reason: string): never {
-  const candidates = candidateView(status.roots, status.activeRoot);
-  throw nexusError('E16', 'working directory does not belong to a single root', {
-    reason,
-    suggestion: 'Pass --root <rootId> or --roots <id,id> (or --roots all).',
-    evidence: { candidates },
-  });
-}
-
 /**
  * Select the roots for one query. `--root` and `--roots` are mutually
- * exclusive (E00); an unattributable cwd without a scope is E16, never an
- * implicit "search everything".
+ * exclusive (E00). Without either, every usable root is selected and results
+ * are grouped by root; the cwd still resolves `activeRoot` for display and
+ * nested-root notes, but it no longer narrows the query set. An explicit
+ * unknown root id stays E16.
  */
 export function resolveQueryScope(status: StatusReport, options: ScopeOptions): ScopeSelection {
   if (status.state === 'uninitialized') {
@@ -114,7 +107,7 @@ export function resolveQueryScope(status: StatusReport, options: ScopeOptions): 
     .map((root) => root.rootId)
     .sort();
 
-  if (explicitRoots === 'all') {
+  const selectAll = (): ScopeSelection => {
     const usable = all.filter((root) => root.staleness !== 'failed');
     const failedRoots = all
       .filter((root) => root.staleness === 'failed')
@@ -139,6 +132,10 @@ export function resolveQueryScope(status: StatusReport, options: ScopeOptions): 
         .map((root) => root.rootId)
         .sort(),
     };
+  };
+
+  if (explicitRoots === 'all') {
+    return selectAll();
   }
 
   if (explicitRoots !== null) {
@@ -198,24 +195,5 @@ export function resolveQueryScope(status: StatusReport, options: ScopeOptions): 
     };
   }
 
-  if (activeRoot === null) {
-    e16(status, 'cwd is at the workspace root or outside every indexed root');
-  }
-  const active = all.find((root) => root.rootId === activeRoot);
-  if (active === undefined) {
-    throw nexusError('E16', 'active root is not indexed', {
-      reason: `active root ${activeRoot} has no index`,
-      suggestion: 'Pass --root explicitly or rebuild.',
-      evidence: { candidates },
-    });
-  }
-  return {
-    scope: 'root',
-    roots: [active],
-    activeRoot,
-    nestedRootIds,
-    candidates,
-    failedRoots: active.staleness === 'failed' ? [active.rootId] : [],
-    staleRoots: active.staleness === 'fresh' ? [] : [active.rootId],
-  };
+  return selectAll();
 }

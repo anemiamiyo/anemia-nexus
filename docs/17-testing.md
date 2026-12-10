@@ -1,4 +1,4 @@
-<!-- 来源：《Anemia Nexus》技术设计与开发任务书 v1.24 · 第 17 章 测试与验收；原文照录，未修改技术内容。 -->
+<!-- 来源：《Anemia Nexus》技术设计与开发任务书 v1.24 · 第 17 章 测试与验收；原文照录。v1.26（2026-12-10，负责人特许）修订多 root 查询验收项。 -->
 
 # 17. 测试与验收
 
@@ -78,7 +78,7 @@ fixtures/local/            # 已加入 .gitignore，用户自行拷入
 10. 索引版本升级是否安全。
 11. 同一构建指纹下输出是否逐字节可复现。
 12. Surface 判定与 api-diff 分级是否准确，`evidenceSource` 是否正确。
-13. 多 root 查询路由是否准确：cwd 在 root 内只取本 root；cwd 在仓库根且未给 scope 时必须报 E16；`--roots all` 结果按 root 分组、无跨 root 排序与去重、同名符号 `globalAmbiguous` 标记正确。
+13. 多 root 查询路由是否准确：不指定 root 时默认查全部 root（`scope=all`、按 root 分组）；`--root` 只查该 root；结果按 root 分组、无跨 root 排序与去重、同名符号 `globalAmbiguous` 标记正确；显式指定不存在的 root 报 E16。
 14. 多 root 构建隔离是否成立：故意让一个 root 构建失败，其余 root 仍成功且各自索引可用；失败 root 被标 `stale`，工作区不声称整体完整；不存在跨 root 合并索引。
 15. 根集合变更是否只影响该影响的 root：新增一个 package 只新增其索引，移除一个只删其目录，其余 root 的 `index.db` 修改时间与内容不变。
 16. 配置优先级：`roots.<rootId>` > `defaults` > 内置基线；任何一层都不能删除内置基线条目（删了应被忽略并给出 warning）。

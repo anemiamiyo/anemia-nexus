@@ -1,4 +1,4 @@
-<!-- 来源：《Anemia Nexus》技术设计与开发任务书 v1.24 · 第 5 章 核心数据模型；原文照录，未修改技术内容。 -->
+<!-- 来源：《Anemia Nexus》技术设计与开发任务书 v1.24 · 第 5 章 核心数据模型；原文照录。v1.26（2026-12-10，负责人特许）修订 5.8.2 init 默认值与 5.9 根路由默认范围。 -->
 
 # 5. 核心数据模型
 
@@ -254,7 +254,7 @@ Nexus 的承诺前提是"每个 package 都能独立 typecheck"。多根仓库�
 
 **跨根关系规则（关键）**：只有当 A 的 `package.json` 在 `dependencies`/`devDependencies`/`peerDependencies` 里显式声明 B，且 B 的 `exports` 能把 import 解析到 B 内的具体文件时，才允许一条跨根边，标 `depType: cross-package`、`analysisEngine: package-boundary`、`relationClass: certain`。不满足任一条，一律记 `unresolved(package-boundary)` 并写明原因（未声明依赖 / exports 不匹配 / 目标 root 未被索引）。**禁止**用 tsconfig `paths`、相对路径上跳或目录约定去"推断"跨包依赖。
 
-**选择行为**：`nex init` 检测到多个 root 时，交互式列出根并给出建议——**默认建议分别建索引**；用户可选择全部、或只选其中若干。非 TTY 环境必须显式给 `--roots all` 或 `--roots packages-ui,apps-docs`，缺失即退出并打印可选根（E15）。
+**选择行为**：`nex init` 默认选中全部可索引 root 并直接写入 `.nexus/` 配置（v1.26 起）；TTY 下仍打印候选表并做一次写入确认，非 TTY 下以 `--yes` 确认。需要只选部分 root 时显式给 `--roots packages-ui,apps-docs`；`--no-write-config` 只打印计划不落盘。
 
 ```json
 {
@@ -267,7 +267,7 @@ Nexus 的承诺前提是"每个 package 都能独立 typecheck"。多根仓库�
 }
 ```
 
-**与查询、增量、MCP 的关系**：`status` 返回 `roots[]`（每个 root 的 `state` / `staleness` / 文件数 / 构建指纹摘要），并标出 `activeRoot`；CLI 查询默认作用于 `activeRoot`，可用 `--root` 切换，`--roots all` 时结果按 root 分组且各自带 coverage，不混排。MCP 的 8 个工具加可选 `root` 参数（缺省 `activeRoot`），返回体带 `rootId`；不新增工具。增量按 root 独立失效；`workspaces.roots`、`exclude`、`followTsReferences` 任一变化 → 先重算根集合，仅新增 root 全量、移除 root 删除、其余 root 按各自配置哈希判定后增量（见 5.8）。
+**与查询、增量、MCP 的关系**：`status` 返回 `roots[]`（每个 root 的 `state` / `staleness` / 文件数 / 构建指纹摘要），并标出 `activeRoot`；CLI 查询不指定 `--root` / `--roots` 时默认查询**全部可用 root**，结果按 root 分组且各自带 coverage，不混排（v1.26 起；`activeRoot` 仅用于展示与嵌套提示）。MCP 的 8 个工具加可选 `root` / `roots` 参数（缺省同样为全部 root），返回体带 `rootId`；不新增工具。增量按 root 独立失效；`workspaces.roots`、`exclude`、`followTsReferences` 任一变化 → 先重算根集合，仅新增 root 全量、移除 root 删除、其余 root 按各自配置哈希判定后增量（见 5.8）。
 
 **禁止**：把多 root 合并成单一索引；为未声明依赖的两个 package 造边；用"同仓库"作为跨包引用成立的依据；在 root 选择上静默替用户做决定。
 
@@ -300,11 +300,14 @@ Nexus 的承诺前提是"每个 package 都能独立 typecheck"。多根仓库�
   },
   "style": { "aliases": {}, "extensions": [".css", ".scss", ".less"], "html": false },
   "vue": { "typeResolver": null },
+  "experimental": { "fileFastPath": false },
   "commands": { "allow": [] }
 }
 ```
 
 **合并优先级**：内置基线（不可删）→ `defaults` → `roots.<rootId>`；越靠后优先级越高，但任何一层都不能删除内置基线条目。合并结果按 root 计算哈希，写进该 root 的 manifest，供失效判断与 `doctor` 回显。
+
+`experimental` 段只接受已登记的实验开关（当前仅 `fileFastPath`，默认 `false`）。实验开关变化会改变 `configHash`，因此切换后的第一次 `update` 会先做一次全量重建，下一次更新才可能生效。未知字段仍按 `strict()` 报 E17。
 
 ### 5.8.2 命令语义
 
@@ -312,9 +315,9 @@ Nexus 的承诺前提是"每个 package 都能独立 typecheck"。多根仓库�
 
 1. 按 5.7 的顺序探测工作区声明，得到候选 root 列表。
 2. 逐个判定可索引性：有 tsconfig 且能独立 typecheck 才算 root；文档站、纯配置包、无 TS 的 utils 标 `non-indexable` 并单独列出，不静默丢弃。
-3. TTY 下打印候选表（名称 / 路径 / tsconfig / exports / 是否可索引），让用户选"全部 / 部分 / 跳过"；非 TTY 必须给 `--roots all|a,b`，否则 E15 退出并列候选。
+3. TTY 下打印候选表（名称 / 路径 / tsconfig / exports / 是否可索引）并确认；默认选中全部可索引 root，可用 `--roots a,b` 只选部分。非 TTY 下需要 `--yes`，缺失时报 E00（用法错误，退出 64）并打印候选。
 4. 生成 `.nexus/nexus.config.json`（带注释的 JSON 不支持注释，因此生成 `.nexus/nexus.config.example.json` 作为注释版参考，真实配置保持纯 JSON）与 `.nexus/workspace.json`、`.nexus/roots/<rootId>/` 目录。
-5. 默认**只打印**拟写入内容；TTY 需一次确认，非 TTY 需显式 `--write-config`，否则不落盘。
+5. 默认**写入**配置（v1.26 起）；TTY 需一次确认，非 TTY 需 `--yes`。`--no-write-config` 只打印拟写入内容，不落盘。
 6. 不写 AGENTS.md、不写 MCP 配置、不改 `.gitignore`，只在末尾打印需要用户自己添加的一行。
 
 **build（在仓库根执行）**：先读 `workspace.json` 与配置算 `rootSetHash` 与各 root 的 `configHash`；按 package 依赖拓扑排序（被依赖方先建，保证 `.d.ts` 就绪）；每个 root 独立子进程、独立 SQLite 连接、独立锁文件，并发由 5.10 的全局调度器统一分配（不再硬编码 `min(4, cpu/2)`）。**失败隔离**：某 root 失败不终止其它 root，末尾汇总 `failedRoots` 并非零退出；任何情况下都不产出跨 root 的合并索引，失败 root 保持上一次成功状态并标 `stale`。
@@ -327,30 +330,30 @@ Nexus 的承诺前提是"每个 package 都能独立 typecheck"。多根仓库�
 
 ## 5.9 查询期根路由（单包 / 指定包 / 全包）
 
-索引永不跨 root，查询也不跨 root 读，只在边界上做受限聚合。三个概念必须分开：`rootId`（索引单元，构建期确定，运行期只读）、`activeRoot`（本次调用的默认归属，由 cwd 或显式参数决定，不跨会话缓存猜测）、`scope`（本次覆盖范围：`root` / `roots` / `all`）。
+索引永不跨 root，查询也不跨 root 读，只在边界上做受限聚合。三个概念必须分开：`rootId`（索引单元，构建期确定，运行期只读）、`activeRoot`（cwd 归属的 root，仅用于展示、默认值提示与嵌套关系提示，不跨会话缓存猜测）、`scope`（本次覆盖范围：`root` / `roots` / `all`）。
 
-**cwd 归属解析**：取 cwd 相对仓库根的路径，按 rootPath 做**最长前缀匹配**；命中唯一 root 即 `activeRoot`。cwd 落在仓库根或任何 root 之外 → 归零，必须显式给 `--root` 或 `--roots`；此时若仍未给，报 **E16**（E15 是构建期根集合歧义，语义不同，不复用），并列出候选 root。cwd 同时落在两个嵌套 root 内 → 按最长路径取胜并打印一条提示，提示嵌套关系。
+**cwd 归属解析**：取 cwd 相对仓库根的路径，按 rootPath 做**最长前缀匹配**；命中唯一 root 即 `activeRoot`。cwd 落在仓库根或任何 root 之外时 `activeRoot` 为 `null`，不影响查询：不指定 `--root` / `--roots` 时默认 `scope=all`（v1.26 起）。cwd 同时落在两个嵌套 root 内 → 按最长路径取胜并打印一条提示，提示嵌套关系。
 
-**包内调用（cwd 在 root A 内）**：默认 `scope=root`，只读 A 的索引。目标符号只存在于 B 时返回 `not-found`，附"该符号存在于 root B，但 A 未声明依赖，不跨 root 取值"，不返回 B 的数据；A 的 package.json 已声明依赖 B 且 B 的 exports 可解析时，只呈现索引期已记录的 `cross-package` 边，不现场展开 B 的符号。
+**默认范围（v1.26 起）**：不指定 root 时查询全部已建索引 root，结果按 root 分组；要只看 cwd 所属 root，显式 `--root <rootId>` 或 `--roots <rootId>`。这样从仓库根、任意子目录或脚本中调用都不再需要先判断 root，也不再因 cwd 无归属而报 E16。
 
 ```bash
-nex deps src/styles/theme.scss --root ui --reverse
-nex impact packages/ui/src/button.ts --roots ui,docs
-nex query useButton --roots all
+nex deps src/styles/theme.scss --root ui --reverse   # 只看 ui
+nex impact packages/ui/src/button.ts --roots ui,docs  # 看两个 root
+nex query useButton                                    # 默认全部 root
 nex status --roots all
 ```
 
 | scope | 行为 | 完整性承诺 |
 |---|---|---|
-| `root`（默认） | 只查 `activeRoot`，返回带 `rootId` | 仅对该 root 承诺确定性关系 0 漏报 |
+| `all`（默认） | 并行查全部已建索引 root，结果 `byRoot` 分组 | 仅当全部 root fresh 时给整体完整性，否则列 `staleRoots` |
 | `roots a,b` | 并行查指定 root，结果按 root 分组 | 逐 root 承诺，不合并声明 |
-| `all` | 并行查全部已建索引 root，结果 `byRoot` 分组 | 仅当全部 root fresh 时给整体完整性，否则列 `staleRoots` |
+| `root` | 只查给定 root，返回带 `rootId` | 仅对该 root 承诺确定性关系 0 漏报 |
 
 **all 模式四条硬规则**：组内保持原有排序，组间不做全局排序；不做跨 root 去重；同名符号跨 root 命中各自独立成条，并在顶层给 `globalAmbiguous: true` 与候选清单；预算按 root 均分 `budget/N`，超出报 E10 并指出是哪个 root 撑爆。
 
 **cross-package 反向边的呈现**：查询结果可带独立的 `crossRootEdges` 段，只列索引期已记录的跨包边（`fromRoot` / `toRoot` / `specifier` / `confidence`），并标"来自已声明的 package 依赖"，不展开对方符号、不作为本次查询的 completeness 依据。
 
-**输出与 MCP**：`lines` 每行以 `[rootId]` 前缀开头（单 root 时可省略）；`json` 每条带 `rootId`；`pretty` 按 root 分小节。8 个 MCP 工具加可选 `root` 与 `roots`（`"all"` 或 `string[]`），缺省 `activeRoot`；server 启动时唯一 root 自动绑定，多 root 且客户端未给 → E16 + 候选清单，不默认第一个。
+**输出与 MCP**：`lines` 每行以 `[rootId]` 前缀开头（单 root 时可省略）；`json` 每条带 `rootId`；`pretty` 按 root 分小节。8 个 MCP 工具加可选 `root` 与 `roots`（`"all"` 或 `string[]`），缺省同样查询全部 root；返回体带 `rootId`，多 root 时按 root 分组，不默认第一个。
 
 **禁止**：把多 root 结果合并成一张符号表后统一排序去重；在 `all` 模式假设"符号全局唯一"；查询期用相对路径上跳或 tsconfig paths 去补另一个 root 的符号；部分 root 过期时仍声明引用全集完整。
 

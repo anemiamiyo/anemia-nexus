@@ -1,4 +1,4 @@
-<!-- 来源：《Anemia Nexus》技术设计与开发任务书 v1.24 · 第 11 章 CLI 命令设计；正文原文照录。11.1 的通道纪律与 11.3 的 mcp --project 为 Phase 07 实现裁定补充（2026-11-13）。 -->
+<!-- 来源：《Anemia Nexus》技术设计与开发任务书 v1.24 · 第 11 章 CLI 命令设计；正文原文照录。11.1 的通道纪律与 11.3 的 mcp --project 为 Phase 07 实现裁定补充（2026-11-13）。v1.26 修订 init 默认值与全局 root 默认范围（2026-12-10，负责人特许）。 -->
 
 # 11. CLI 命令设计
 
@@ -10,7 +10,7 @@ v1.24 对本章做了结构性重排（P2-01/P2-02），并修复 v1.23 中参�
 
 | 分组 | 主命令 | 作用 | 是否有副作用 |
 |---|---|---|---|
-| 生命周期 | `nex init` | 探测根、生成配置与索引目录骨架 | 写 `.nexus/`（需确认） |
+| 生命周期 | `nex init` | 探测根、生成配置与索引目录骨架 | 默认全部 root 并写入 `.nexus/`（需确认） |
 | | `nex build` | 全量构建（按 root 分发） | 写 `.nexus/` |
 | | `nex update` | 增量更新（按 root 失效） | 写 `.nexus/` |
 | | `nex status` | 状态、覆盖、健康、能力声明；**永不报错** | 只读 |
@@ -53,8 +53,8 @@ v1.24 对本章做了结构性重排（P2-01/P2-02），并修复 v1.23 中参�
 | `--budget-hint <tokens>` | 正整数 | 无 | 软性预算提示；超预算只降级层次，不删条目 |
 | `--cursor <token>` | 字符串 | 无 | 续读游标 |
 | `--output-file <path>` | 路径 | 无 | 显式落盘；默认不写任何文件 |
-| `--root <rootId>` | 字符串 | `activeRoot` | 单 root；与 `--roots` 互斥（同现报 64） |
-| `--roots <sel>` | `all` 或逗号分隔 | `activeRoot` | 多 root 范围；与 `--root` 互斥 |
+| `--root <rootId>` | 字符串 | 无（缺省查全部 root） | 单 root；与 `--roots` 互斥（同现报 64） |
+| `--roots <sel>` | `all` 或逗号分隔 | `all` | 多 root 范围；与 `--root` 互斥 |
 | `--yes` | flag | 关 | 非交互确认（等价于对所有确认回答 yes） |
 | `--non-interactive` | flag | 自动检测 | 强制非交互；任何需要输入的场景改报错并给出所需参数 |
 | `--version` | flag | — | 打印版本、包名、Node 版本、构建指纹（若在项目内） |
@@ -65,13 +65,13 @@ v1.24 对本章做了结构性重排（P2-01/P2-02），并修复 v1.23 中参�
 1. 同一语义只允许一个参数名。跨包的路径范围一律用 `--root` / `--roots`，不允许某些命令用 `--package`、另一些用 `--workspace`。
 2. 布尔开关统一 `--flag` / `--no-flag` 形态，不使用 `--flag=true`。
 3. 所有列表型输出共享 `--cursor` / `--no-truncate` / `--budget-hint` 三个参数，不允许某命令自造 `--page` / `--limit`。
-4. 破坏性操作（`api-snapshot` 覆盖基线、`doctor --repair`、`init --write-config`）必须显式确认；非 TTY 下必须 `--yes`，否则退出 64 并打印所需参数。
+4. 破坏性操作（`api-snapshot` 覆盖基线、`doctor --repair`、`init` 默认写配置）必须显式确认；非 TTY 下必须 `--yes`，否则退出 64 并打印所需参数。
 
 ## 11.3 命令专有参数（只列差异，避免重复）
 
 | 命令 | 专有参数 |
 |---|---|
-| `init` | `--roots <sel>`、`--write-config`、`--force`（覆盖已有配置，需 `--yes`）、`--no-typecheck`（跳过独立 tsc 校验，不推荐） |
+| `init` | `--roots <sel>`（默认 `all`）、`--no-write-config`（只打印不落盘）、`--force`（覆盖已有配置，需 `--yes`）、`--no-typecheck`（跳过独立 tsc 校验，不推荐） |
 | `build` | `--serial`、`--concurrency <1..32>`、`--rebuild`、`--budget-mb <n>`（单 root 上限） |
 | `update` | `--rebuild-affected`、`--files <glob>`、`--serial`、`--concurrency <1..32>`、`--budget-mb <n>` |
 | `status` | `--roots <sel>`、`--json-schema`（打印输出 Schema；0.1.1 起提供） |
@@ -118,8 +118,8 @@ v1.24 对本章做了结构性重排（P2-01/P2-02），并修复 v1.23 中参�
 
 | 场景 | TTY 行为 | 非 TTY 行为 |
 |---|---|---|
-| `init` 根选择 | 列表 + 选择 | 必须 `--roots`，否则 E00（用法错误，退出 64）；根集合歧义仍报 E15 |
-| `init` 写配置 | 一次确认 | 必须 `--write-config` + `--yes`，否则只打印 |
+| `init` 根选择 | 候选表 + 默认全选 + 确认 | 默认 `all`；`--roots a,b` 可缩小；缺 `--yes` 时 E00（退出 64） |
+| `init` 写配置 | 一次确认 | 默认写入，必须 `--yes`；`--no-write-config` 只打印 |
 | `doctor --repair` | 确认后执行 | 必须 `--yes` |
 | `api-snapshot` 覆盖 | 确认后覆盖 | 必须 `--yes` |
 | 破坏性 `--force` | 二次确认 | 必须 `--yes` |
@@ -161,5 +161,5 @@ nex search trim --path "src/utils/**" --type fn
 - stderr 打印 `Build execution mode: process-parallel | process-fallback | serial`、`Resource budget: N workers`、root 数与降级原因；`--quiet` 不打印。
 - JSON / lines 输出的 `execution` 提供 `mode`、`concurrency`、`processWorkers`、`inProcessRoots`、`fallbackReason`、`workerPids`；`resources` 提供 `parentPeakRssMB` 与 `estimatedTotalPeakMB`。
 - 内部 Worker 入口（`dist/worker.js`）不是公开命令，也不在包 `exports` 中；`nex --help` 不列出。
-- 完整实施与验证见 `phase-08-multi-root-parallel-build-report.md`。
+- 完整实施摘要与性能数据见 `24-implementation-status.md` §24.3 / §24.4。
 

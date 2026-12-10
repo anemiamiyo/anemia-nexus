@@ -238,7 +238,7 @@ export function registerTools(
           },
           lastIntegrityCheck: null,
           degraded: [],
-          guidance: ['nex doctor', 'nex init --roots all --write-config --yes', 'nex build'],
+          guidance: ['nex doctor', 'nex init --yes', 'nex build'],
           warnings: [{ code: nexus.code, message: nexus.message, severity: 'error' }],
           formatApplied: decision.format,
           formatFallback: decision.fallback,

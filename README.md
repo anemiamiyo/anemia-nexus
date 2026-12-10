@@ -2,7 +2,7 @@
 
 **把“这次改动会影响谁”变成能核对的事实**：一个面向 TypeScript / Vue 仓库的确定性索引、变更审计与 API 治理工具。
 
-> **版本 0.1.3（预览版，不是正式版）**。包仍是 `private`，发布流程未启用；接口和输出可能继续调整。0.1.3 新增 Vue `<script>` / `<script setup>` 静态调用边（Vue 模板调用仍不在范围内，已作为盲区显式声明），并包含 0.1.2 的多 Root 资源感知并行构建。变更见 [`CHANGELOG.md`](CHANGELOG.md)。项目用 Node.js ≥ 22.16.0，默认离线，除 `.nexus/` 外不写项目文件。
+> **版本 0.1.3（预览版，不是正式版）**。包仍是 `private`，发布流程未启用；接口和输出可能继续调整。0.1.3 新增 Vue `<script>` / `<script setup>` 静态调用边（Vue 模板调用仍不在范围内，已作为盲区显式声明），并包含 0.1.2 的多 Root 资源感知并行构建；多 root 查询默认覆盖全部 root 并按 root 分组，`nex init` 默认写入全部 root 的配置。变更见 [`CHANGELOG.md`](CHANGELOG.md)。项目用 Node.js ≥ 22.16.0，默认离线，除 `.nexus/` 外不写项目文件。
 
 ---
 
@@ -45,8 +45,8 @@ Anemia Nexus 先建立一份本地索引，再回答：
 npm install
 npm run build
 
-# 在项目根目录执行：发现 root、写配置、建索引
-node packages/cli/dist/main.js init --roots all --write-config --yes
+# 在项目根目录执行：发现全部 root、写配置、建索引（非 TTY 需 --yes）
+node packages/cli/dist/main.js init --yes
 node packages/cli/dist/main.js build
 node packages/cli/dist/main.js status
 ```
@@ -110,12 +110,28 @@ nex search trim --path "src/utils/**" --type fn
 
 匹配结果按“精确 → 前缀 → 子串 → 子序列”排序；`--type` 限定符号种类，`--path` 支持前缀或 glob，`--public` / `--internal` 限定可见性。搜索不到时会明确返回“无匹配”，不会拿旧数据或猜测结果充数。
 
+## 配置
+
+`nex init` 生成 `.nexus/nexus.config.json`（纯 JSON，Zod 严格校验，未知字段报 E17），默认选中所有可索引 root 并直接写入；`--no-write-config` 只打印。需要时可手改：
+
+```json
+{
+  "configVersion": 1,
+  "workspaces": { "mode": "prompt", "roots": ["ui", "docs"] },
+  "experimental": { "fileFastPath": false }
+}
+```
+
+- 查询不指定 `--root` / `--roots` 时默认全部 root，结果按 root 分组；`--root ui` 只看一个 root。
+- `experimental.fileFastPath` 是默认关闭的实验开关；开启后切换配置的第一次 `update` 仍需一次全量重建。
+- 同时存在 `.json` 与 `.ts` 配置、或 `.ts` 配置未授权时报 E17 / E18；默认不执行配置文件。
+
 ## 它是怎么工作的
 
 1. **发现 root**：读取 `package.json` / `tsconfig`，每个可独立类型检查的包是一个 root。
 2. **建索引**：SCIP 为主，TS Compiler API 校验，Vue SFC 通过 `@vue/language-core` 投影；索引存进内置 `node:sqlite`，只写 `.nexus/`。
 3. **分关系等级**：`certain`（语义确定）、`heuristic`（启发式）、`dynamic-unresolved`（动态、明确不保证）。任何“全集”结论都必须同时给出覆盖范围。
-4. **增量更新**：按内容 Hash 发现变化，保守地重建受影响 root；文件级局部 AST 复用尚未实现。
+4. **增量更新**：按内容 Hash 发现变化，保守地重建受影响 root；文件级局部 AST 复用尚未实现（实验性窄快路径只在单文件函数体改动时跳过整 root SCIP，默认关闭）。
 5. **输出分层**：`json` 给机器，`markdown` 给报告，`lines` 给 Agent/CI，`pretty` 给人。
 
 ## 边界
@@ -124,7 +140,7 @@ nex search trim --path "src/utils/**" --type fn
 - 静态调用图覆盖 TS/TSX 与 Vue `<script>` / `<script setup>`；Vue 模板表达式（事件绑定、插值、`v-*`）不产调用边，并作为盲区声明。
 - 不做 IDE、不做 LSP、不做运行时探针、不做代码生成或自动修复。
 - “零漏报”只适用于 `certain` 关系，且只在覆盖完整、分析成功的文件上成立；**“未发现引用”不等于“确认不存在引用”**。
-- 增量粒度是 root，不是文件；10k 行夹具上单文件增量仍超过 2s 目标，查询 p95 也超过 30ms 目标（详见 [`docs/24-implementation-status.md`](docs/24-implementation-status.md)）。
+- 增量粒度是 root，不是文件；10k 行夹具上单文件增量仍超过 2s 目标，查询 p95 也超过 30ms 目标（详见 [`docs/24-implementation-status.md`](docs/24-implementation-status.md)）。实验性窄快路径默认关闭，会写 `.nexus/cache/fastpath/`，且不覆盖 `.vue`。
 - 多 root 默认并行，但 2–4 个极小 root 时子进程固定开销可能抵消收益；可用 `--serial` / `--concurrency 1` 退出并行。
 - 50k/300k/1M 行档未验证，不把 10k 的结果外推。
 - 4 个 workspace 包仍为 `private: true`，`0.1.3` 不是稳定发布版。

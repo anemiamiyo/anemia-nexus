@@ -1285,7 +1285,11 @@ async function buildRoot(input: {
       });
     }
     updateIndexingPhase(projectRoot, root.rootId, 'analyze');
-    const fastPathEnabled = fileFastPathEnabled();
+    // The experimental fast path is opt-in twice over: configuration
+    // (`experimental.fileFastPath`) or the internal `NEXUS_FILE_FASTPATH=1`
+    // probe variable. Both default off; nothing changes when neither is set.
+    const fastPathEnabled =
+      fileFastPathEnabled() || options.loadedConfig.config?.experimental.fileFastPath === true;
     const fastPathRequest: FastPathRequest | null =
       fastPathEnabled && mode === 'incremental'
         ? {

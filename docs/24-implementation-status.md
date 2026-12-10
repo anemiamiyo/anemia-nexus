@@ -8,7 +8,7 @@
 
 ## 24.1 阶段结论
 
-Phase 00–07 已完成；Phase 08（多 Root 资源感知并行）已作为 0.1.2 的功能任务交付；0.1.3 交付 Vue `<script>` / `<script setup>` 调用边（模板调用仍不实现，见 §24.4 第 7 条）。产品以 **0.1.3 预览版**交付（4 个 workspace 包仍为 `private`）。0.1.1–0.1.3 变更见 `CHANGELOG.md`。
+Phase 00–07 已完成；Phase 08（多 Root 资源感知并行）已作为 0.1.2 的功能任务交付；0.1.3 交付 Vue `<script>` / `<script setup>` 调用边（模板调用仍不实现，见 §24.4 第 7 条）与实验性窄快路径（默认关闭，见 §24.4 第 16 条）。产品以 **0.1.3 预览版**交付（4 个 workspace 包仍为 `private`）。0.1.1–0.1.3 变更见 `CHANGELOG.md`。
 
 | 阶段 | 范围 | 结论 | 关键证据 |
 |---|---|---|---|
@@ -23,12 +23,12 @@ Phase 00–07 已完成；Phase 08（多 Root 资源感知并行）已作为 0.1
 
 ## 24.2 落地时确定的实现裁定
 
-以下裁定已在实现中生效；跨章节口径以 `00-revision-notes.md` 的 v1.25 行为准。
+以下裁定已在实现中生效；跨章节口径以 `00-revision-notes.md` 的 v1.25 / v1.26 行为准。
 
 1. **运行环境**：最低 Node.js `22.16.0`，开发机验证过 22.16.0 与 24.22.x；`engines` 不因开发机升级而提高。
 2. **分析器版本**：固定 `@sourcegraph/scip-typescript@0.4.0`。升级 0.6.x 需单独评审 TS 6 / Node ≥22.23.4 兼容性。
 3. **存储**：只用内置 `node:sqlite`，当前 `SCHEMA_VERSION = 4`；旧版本库由 `ensureSchema` 报 E06，不自动迁移。
-4. **增量粒度**：root 级保守重建，不做文件级 AST 复用；`update` 只重建受影响 root。
+4. **增量粒度**：root 级保守重建，不做文件级 AST 复用；`update` 只重建受影响 root。实验性窄快路径只跳过整 root SCIP，仍属 root 级重建，不改变此裁定。
 5. **内存预算**：由 `process.availableMemory()` / `constrainedMemory()` 动态计算（缺省取可用内存一半，下限 128 MB）；显式 `resources.maxMemoryMB` 仍生效，旧配置的 900 不被强制改写。
 6. **架构模块**：仅由配置 `architecture.modules[]` 的显式 `include` 模式声明，附 `allow` 规则；不从目录名推断。
 7. **Surface 路径**：符号路径与导出声明的声明路径统一按 root-relative 匹配；嵌套 root 不再恒为空。
@@ -79,21 +79,20 @@ Phase 00–07 已完成；Phase 08（多 Root 资源感知并行）已作为 0.1
 13. **Surface 首次基线**：仓库没有已发布旧版本时，`api-snapshot` 只能建立自洽基线，不构成跨版本兼容结论。
 14. **`doctor --repair` 的保守性**：只修 `.nexus/` 派生数据；损坏的 committed DB 保留供检查，需人工删除后重建。
 15. **第三方分析器复用少于设计表**：未引入 dependency-cruiser、Knip、API Extractor；依赖/调用图、Surface 与重复检测均为自研索引与规则实现（第 3 章「实现注记」）。
-16. **窄快路径（实验性，默认关闭）**：`NEXUS_FILE_FASTPATH=1` 时，单文件 `.ts` / `.tsx` 且"仅函数体内部改动、导出/签名/import/依赖不变"的 `update` 可跳过整 root SCIP，改为重放上一次 committed build 的派生 SCIP document + 只对变更文件跑单文件 SCIP；其余阶段（TS Program、映射、调用/依赖图、Surface、全量快照写入）与全量构建同源。**不含** `.vue`（脚本/模板/样式/自定义块一律回退）、`.d.ts`、`.json`、配置、样式文件，不含新增/删除/重命名与多文件变更；含 `.vue` 的 root 也整体回退。任何条件不满足即自动回退现有 root 级全量重建，日志为 `fastpath-applied` / `fastpath-fallback reason=...` / `fastpath-disabled`。10k 行档实测墙钟约 −17%，P3 ≤ 2 s 仍未达标，**不构成文件级增量**，也不得对外宣称文件级增量已实现；模板调用仍不产调用边。详见 `docs/phase-09-file-fastpath-report.md`。
+16. **窄快路径（实验性，默认关闭）**：`experimental.fileFastPath`（配置，默认 `false`）或内部 `NEXUS_FILE_FASTPATH=1`（探针/测试）任一开启后，单文件 `.ts` / `.tsx` 且"仅函数体内部改动、导出/签名/import/依赖不变"的 `update` 可跳过整 root SCIP，改为重放上一次 committed build 的派生 SCIP document + 只对变更文件跑单文件 SCIP；其余阶段（TS Program、映射、调用/依赖图、Surface、全量快照写入）与全量构建同源。配置开关会改变 `configHash`，切换后的第一次 `update` 仍做一次全量重建。**不含** `.vue`（脚本/模板/样式/自定义块一律回退）、`.d.ts`、`.json`、配置、样式文件，不含新增/删除/重命名与多文件变更；含 `.vue` 的 root 也整体回退。任何条件不满足即自动回退现有 root 级全量重建，日志为 `fastpath-applied` / `fastpath-fallback reason=...` / `fastpath-disabled`。10k 行档实测墙钟约 −17%，P3 ≤ 2 s 仍未达标，**不构成文件级增量**，也不得对外宣称文件级增量已实现；模板调用仍不产调用边。详见 `docs/phase-09-file-fastpath-report.md`。
 
 ## 24.5 可复核入口
 
 | 内容 | 位置 |
 |---|---|
 | 变更摘要 | `CHANGELOG.md` |
-| 多 Root 并行实施报告 | `docs/phase-08-multi-root-parallel-build-report.md` |
 | Vue `<script>` 调用图夹具与门禁 | `fixtures/F20-vue-script-calls`、`packages/core/test/vue-calls.test.ts` |
 | 窄快路径（实验性）实施报告与夹具 | `docs/phase-09-file-fastpath-report.md`、`fixtures/F21-file-fastpath`、`fixtures/F22-vue-script-fastpath`、`packages/core/test/fastpath*.test.ts`、`tools/perf/fastpath.mjs` |
 | 发布验证（12 项） | `docs/release/0.0.0.md` |
-| 0.1.0 预览版说明 | `docs/release/0.1.0-preview.md` |
 | 架构与契约 | `docs/01`–`docs/23`、`appendix-a-d.md` |
 | Node API 最低版本 | `docs/runtime-api.md` |
 | 测试与性能命令 | `npm test`、`npm run typecheck`、`npm run gate:incremental`、`npm run perf`、`node tools/perf/parallel.mjs --roots 2,4,8` |
 | 历史阶段原文 | git 提交 `4367aa6` 及更早版本中的 `docs/phase-00/` … `docs/phase-07/` |
+| 已清理的验证产物 | `phase00/`、`.nexus/debug/`、`.nexus/test-tmp/`、`docs/perf/`、`docs/phase-08-multi-root-parallel-build-report.md`、`docs/architecture-issue-report-2026-12-10.md`、`docs/release/0.1.0-preview.md`；原文与运行证据保留在 git 历史（提交 `c266fee` 及更早） |
 
 维护规则：行为变化先更新 `CHANGELOG.md`；已知限制变化同步更新本文件；涉及架构、数据模型、公开接口或验收口径的变更仍须按 `20-prohibitions.md` 20.6 走规范评审，不能只改本文件。

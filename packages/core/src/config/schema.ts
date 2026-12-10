@@ -130,6 +130,17 @@ export const commandSchema = z.strictObject({
   timeoutMs: z.number().int().positive().max(600_000).default(60_000),
 });
 
+/**
+ * Experimental switches (all default off). `experimental.fileFastPath` is the
+ * supported opt-in for the narrow file fast path; the internal
+ * `NEXUS_FILE_FASTPATH=1` environment variable keeps working for probes and
+ * tests. Enabling it changes the root `configHash`, so the first `update` after
+ * the change does one full rebuild before the fast path can apply.
+ */
+export const experimentalSchema = z.strictObject({
+  fileFastPath: z.boolean().default(false),
+});
+
 export const commandsSchema = z
   .strictObject({
     allow: z.array(commandSchema).default([]),
@@ -156,6 +167,7 @@ export const configSchema = z.strictObject({
   architecture: architectureSchema.default(() => architectureSchema.parse({})),
   surface: surfaceSchema.default(() => surfaceSchema.parse({})),
   vue: vueSchema.default(() => vueSchema.parse({})),
+  experimental: experimentalSchema.default(() => experimentalSchema.parse({})),
   commands: commandsSchema.default(() => commandsSchema.parse({})),
 });
 
@@ -171,6 +183,7 @@ export type ArchitectureConfig = z.infer<typeof architectureSchema>;
 export type ArchitectureModuleConfig = z.infer<typeof architectureModuleSchema>;
 export type WorkspacesConfig = z.infer<typeof workspacesSchema>;
 export type CommandConfig = z.infer<typeof commandSchema>;
+export type ExperimentalConfig = z.infer<typeof experimentalSchema>;
 export type RootOverride = z.infer<typeof rootOverrideSchema>;
 
 export const DEFAULT_CONFIG: NexusConfig = configSchema.parse({ configVersion: 1 });

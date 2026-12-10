@@ -2,9 +2,9 @@
 # Phase 09 实施报告：窄快路径（实验性，默认关闭）
 
 - 日期：2026-12-10（Asia/Shanghai）
-- 依据：`architecture-issue-report-2026-12-10.md` §3.4 方案 D（成本中等、风险中等、覆盖面有限），以及 `docs/24-implementation-status.md` §24.4 第 1 条（文件级增量未实现）。
+- 依据：原《架构问题报告：文件级增量、多 root 并行与 Vue 调用图》§3.4 方案 D（成本中等、风险中等、覆盖面有限；该报告已在 v1.26 文档清理中移除，结论保留在 `docs/24-implementation-status.md`），以及 `docs/24-implementation-status.md` §24.4 第 1 条（文件级增量未实现）。
 - 结论：**部分完成并默认关闭**。第一版只覆盖 `.ts` / `.tsx` 单文件的函数体内部改动；`.vue` 与含 `.vue` 的 root 都不进入快路径，按 20.6 口径登记为"需要整 SFC 影子 SCIP"，自动回退 root 级全量重建。未实现通用文件级增量，**不得**对外宣称文件级增量已实现，也不承诺 P3 ≤ 2 s。
-- 开关：内部环境变量 `NEXUS_FILE_FASTPATH=1`（不出现在 `--help`、不进入配置 schema、不写入任何对外承诺）。关闭时不写派生缓存、不输出任何 `fastpath-*` 日志，索引与 manifest 与 0.1.3 一致。
+- 开关：配置 `experimental.fileFastPath: true`（默认 `false`）或内部 `NEXUS_FILE_FASTPATH=1`；不出现在 `--help`，只作为实验性配置字段登记。关闭时不写派生缓存、不输出任何 `fastpath-*` 日志，索引与 manifest 与 0.1.3 一致。配置切换会改变 `configHash`，第一次 `update` 仍做一次全量重建。
 
 ---
 
@@ -26,7 +26,7 @@
 
 采用的做法：**内容可寻址的派生快照缓存**，位于 `.nexus/cache/fastpath/<rootId>/snapshot.json`（`packages/core/src/index/fastpath-runtime.ts`）。约束：
 
-1. 只在 `NEXUS_FILE_FASTPATH` 打开时写入；关闭时不产生该目录（默认行为零改动的直接证据）。
+1. 只在配置 `experimental.fileFastPath` 或 `NEXUS_FILE_FASTPATH` 打开时写入；关闭时不产生该目录（默认行为零改动的直接证据）。
 2. 只缓存 `.ts` / `.tsx` 源码（不缓存 `.vue`；`.d.ts` 不作为候选），文档与源码同源。
 3. 读取时必须同时满足 `rootId` / `buildId` / `filesHash` 与旧 manifest 一致，且缓存源码重新哈希后等于旧 build 记录的 `source_hash`，否则回退 `source-cache-mismatch` / `old-content-unavailable`。**不是** mtime、大小或启发式。
 4. 完全可删除：缺缓存、缓存过大（> 64 MB）、写入失败都只导致 `fastpath-fallback reason=old-content-unavailable`，随后由回退的全量构建重新写入。
@@ -142,7 +142,7 @@
 
 ### 3.1 `.ts` / `.tsx`（唯一会命中的路径）
 
-1. `buildRoot` 判定 `NEXUS_FILE_FASTPATH` 与 `mode === 'incremental'`，构造 `FastPathRequest { rootSetHash, tsconfigHash, changePlan, mode }`；`mode !== 'incremental'` 时只打印 `fastpath-disabled reason=not-an-incremental-update` 并走原路径。
+1. `buildRoot` 判定配置 `experimental.fileFastPath`（或 `NEXUS_FILE_FASTPATH`）与 `mode === 'incremental'`，构造 `FastPathRequest { rootSetHash, tsconfigHash, changePlan, mode }`；`mode !== 'incremental'` 时只打印 `fastpath-disabled reason=not-an-incremental-update` 并走原路径。
 2. `analyzeRoot` 在**扫描之后、Vue 投影之前**调用 `evaluateFastPath`：校验 change plan、文件类型、root 是否含 `.vue`、旧 build 状态、派生快照、`sourceHash` 校验、再调用纯判定器。任一不满足 → 记录 `fastpath-fallback reason=<code>`，继续执行原有全量分析（**不跳过任何既有阶段**）。
 3. 判定通过后，进入原 SCIP 阶段时改为：`runSingleFileScip`（`.nexus/tmp/<token>/fastpath/` 下写临时 tsconfig，`--cwd <root>`，与全量相同的 compilerOptions，路径型选项绝对化）→ 读取 document → 与缓存中该文件的旧 document 做**项目定义符号集合守卫**（忽略 `local N` / `typeLiteralN`）→ 用新 document 替换缓存 document 集合中的那一个 → 交给原有 `mapSymbolsAndReferences` / `buildGraph` / `buildSurface` / `commitBuild`。
 4. 因此除"SCIP 索引从哪来"之外，**所有下游代码与全量构建完全同源**：mapping stats、references、calls、dependencies、Surface、coverage、monotonic counts 都由同一批函数从同一份（document 集合 + 当前源码的 TS Program）重新计算，不需要"搬运行"，也不存在"部分写入"。
@@ -154,7 +154,7 @@
 
 - 逐行搬运需要为 `references`（全量）、`symbol_map`、`components` 新增 DB 读取器（现有 `store/read.ts` 只按目标/文件名读取，没有全量读取），还要自行重建 `mapping.stats`（`exact/structural/conflict/unmapped`）、`externalReferences` / `localOrUnmappedReferences` 这类跨全部 document 的计数、以及 Surface 快照；任何一处偏差都会让 12.2 的 manifest / coverage 门禁失败。
 - 重放 document 后，`mapSymbolsAndReferences` / `buildGraph` / `buildSurface` / `coverageOf` 全部与全量构建同源，12.2 等价性由构造保证，而不是靠"搬运正确"来保证。
-- 代价是：TS Program、声明收集、映射、调用/依赖图、Surface 仍然完整重算，**只有 SCIP 全量运行被跳过**。因此收益上限比任务书设想的"~40%"低（实测 ≈ −17% 墙钟），与 `architecture-issue-report` §3.3 的判断一致：SCIP 之外的下限（程序构建 + 全量写入 + Node 启动）才是 P3 的主导项。
+- 代价是：TS Program、声明收集、映射、调用/依赖图、Surface 仍然完整重算，**只有 SCIP 全量运行被跳过**。因此收益上限比任务书设想的"~40%"低（实测 ≈ −17% 墙钟）：SCIP 之外的下限（程序构建 + 全量写入 + Node 启动）才是 P3 的主导项。
 
 ### 3.2 `.vue` / 含 `.vue` 的 root
 
@@ -209,7 +209,7 @@
 
 ## 6. 性能记录
 
-采集脚本：`tools/perf/fastpath.mjs`（新增）；原始结果：`docs/perf/fastpath-2026-12-10.json`。
+采集脚本：`tools/perf/fastpath.mjs`（新增）；原始 JSON 记录已随 v1.26 文档清理移除，数据保留在本节表格。
 环境：Windows 10 Pro / Intel i7-10700KF (16 核) / Node 22.16.0 / 可用内存约 15 GB；每档 3 次 `update` 取中位；墙钟为 `spawnSync(CLI)` 端到端，含 Node 冷启动。
 
 | 行数档 | 文件数 | 快路径 update 墙钟 | root 全量 update 墙钟 | 墙钟降幅 | 内部 totalMs（快/全） | SCIP（快/全） | 写入（快/全） | 命中率 |
@@ -222,7 +222,7 @@
 解读（如实记录）：
 
 1. 收益全部来自"整 root SCIP → 单文件 SCIP"：10k 档 SCIP 1883 → 864 ms；单文件 SCIP 的固定成本约 0.8 s（Node 启动 + TS Program + lib.d.ts），所以 1k 档几乎没有收益（全量 SCIP 本身只有约 1 s）。
-2. **写入不可省**：10k 档 `writeMs` 676 ms，占内部总耗时 22.8%、占墙钟 13.7%；`commitBuild` 仍写完整快照。这是本方案的收益上限来源之一（`architecture-issue-report` §3.3 第 4 点）。
+2. **写入不可省**：10k 档 `writeMs` 676 ms，占内部总耗时 22.8%、占墙钟 13.7%；`commitBuild` 仍写完整快照。这是本方案收益上限的主要来源之一。
 3. **P3 ≤ 2 s 仍未达标**：10k 档墙钟 4.93 s。本方案不改变 P3 口径，也不声明 P3 达标；`tools/perf/run.mjs` 的目标值未修改。
 4. Vue 场景命中率为 0（设计如此）；墙钟差异在噪声范围内，说明"拒绝 + 回退"没有引入可测开销。
 5. 5k/10k 档的 analyze 阶段（含单文件 SCIP）反而略低：因为跳过了全量 SCIP 的 document 解析与索引驻留；mapping / graph / Surface 仍与全量同源。
@@ -231,7 +231,7 @@
 
 ### 6.1 `npm run perf`（P1–P8，开关关闭）
 
-命令：`node tools/perf/run.mjs --loc 10000 --repetitions 3`（即 `npm run perf` 的等价调用，加 `--output` 存档），原始结果 `docs/perf/p1-p8-2026-12-10.json`。开关关闭时 P1–P8 与本改动前同源（本方案默认不介入），用于确认没有把基线拖慢：
+命令：`node tools/perf/run.mjs --loc 10000 --repetitions 3`（即 `npm run perf` 的等价调用），原始输出已随文档清理移除，数据保留在本表。开关关闭时 P1–P8 与本改动前同源（本方案默认不介入），用于确认没有把基线拖慢：
 
 | 场景 | 本次 10k 行档 | 目标 | 结论 |
 |---|---|---|---|
@@ -267,7 +267,7 @@ P3 仍超 2 s：本次改动不改变该口径，也不承诺达标；快路径�
 
 ## 8. 是否建议默认开启
 
-**否。** 建议保持 `NEXUS_FILE_FASTPATH` 默认关闭，理由：
+**否。** 建议保持 `experimental.fileFastPath`（及内部环境变量）默认关闭，理由：
 
 1. 收益有限（10k 行档约 −17% 墙钟，且主要来自一个固定成本很高的子进程），而正确性论证依赖"单文件 SCIP 解析等价"这一必须持续守护的前提；
 2. 覆盖面窄（Vue 仓库命中率 0%）；
@@ -296,15 +296,15 @@ P3 仍超 2 s：本次改动不改变该口径，也不承诺达标；快路径�
 - `packages/core/src/index/fastpath-runtime.ts`（派生快照缓存、单文件 SCIP、document 守卫、tsconfig 绝对化）
 - `packages/core/test/fastpath.test.ts`、`packages/core/test/fastpath-cache.test.ts`、`packages/core/test/fastpath-integration.test.ts`
 - `fixtures/F21-file-fastpath/`、`fixtures/F22-vue-script-fastpath/`
-- `tools/perf/fastpath.mjs`、`docs/perf/fastpath-2026-12-10.json`
+- `tools/perf/fastpath.mjs`
 - `docs/phase-09-file-fastpath-report.md`（本文件）
 
 修改：
 
 - `packages/core/src/index/declarations.ts`：把单文件声明收集抽为 `collectDeclarationNodesFromSourceFile` / `collectDeclarationsFromSourceFile`，导出 `declarationStructuralText` / `declarationSignatureText`；`collectDeclarations` 行为不变（同一实现，既有测试通过）。
 - `packages/core/src/index/build.ts`：`analyzeRoot` 的 SCIP 阶段支持"重放派生 document + 单文件 SCIP"（仅开关打开时），新增 `FastPathRequest` / `FastPathSummary` 与进度日志、commit 后写派生快照。
-- `packages/core/src/worker/client.ts`：worker 环境白名单加入 `NEXUS_FILE_FASTPATH`（多 root 子进程模式与父进程一致）。
+- `packages/core/src/worker/client.ts`：worker 环境白名单加入 `NEXUS_FILE_FASTPATH`；配置开关随 `loadedConfig` 传入 worker，两条路径一致。
 - `docs/24-implementation-status.md`：§24.4 新增一条"窄快路径（实验性，默认关闭）"。
 - `CHANGELOG.md`：新增 Unreleased 条目。
 
-未修改：`docs/05`、`docs/08`、`docs/12`、`docs/16`、`docs/20` 等冻结规范正文；`schemaVersion`；`tools/perf/run.mjs` 的 P1–P8 口径；公开 CLI/API。
+未修改：`schemaVersion`；**既有**持久化表/列/查询模型；`tools/perf/run.mjs` 的 P1–P8 口径；公开 CLI 参数（配置新增实验字段除外）。v1.26 中经负责人特许修订了 `docs/05` §5.9、`docs/11`、`docs/16`、`docs/17`、`docs/19`、`docs/20` 的根路由与 init 默认值描述，与本方案无关。

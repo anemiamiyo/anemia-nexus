@@ -248,6 +248,7 @@ export const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
   '--trust-config',
   '--no-color',
   '--write-config',
+  '--no-write-config',
   '--force',
   '--history',
   '--expand',

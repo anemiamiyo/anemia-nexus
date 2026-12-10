@@ -352,7 +352,7 @@ export function buildOnboarding(
       typecheck: 'not-run',
     },
     candidates,
-    nextCommands: ['nex init --roots all --write-config --yes', 'nex build', 'nex status'],
+    nextCommands: ['nex init --yes', 'nex build', 'nex status'],
     estimateSeconds: {
       min: 5,
       max: 120,
