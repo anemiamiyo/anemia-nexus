@@ -1020,7 +1020,9 @@ function analyzeDepsForRoot(
           calleeName,
         });
       }
-      notes.push('call edges are static TS/TSX calls; Vue script calls are not claimed');
+      notes.push(
+        'call edges cover static TS/TSX and Vue <script>/<script setup> calls; Vue template calls are not analyzed (see blindSpots)',
+      );
     } else if (type === 'module') {
       if (modules.length === 0) {
         if (strictTarget) {

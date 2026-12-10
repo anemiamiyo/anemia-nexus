@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.3 — 2026-12-10（Vue `<script>` 调用图）
+
+### 新增
+
+- **Vue `<script>` / `<script setup>` 静态调用边**：从 Vue 影子程序提取同源脚本内的 `CallExpression` / `NewExpression`，经 Volar 映射回 `.vue` 源坐标后写入 `calls`（`analysisEngine = vue-script`）。覆盖同文件定义调用、导入 TS/JS 函数、导入别名、composable 调用、跨 `.vue` 命名导出；无法解析的 callee 按既有 `unresolved` 机制处理，不伪造。
+- **模板调用盲区声明**：`blindSpots` 新增 `code / out-of-scope` 条目「Vue template calls not analyzed」，给出 `affectedFiles`、`affectedSymbols` 估算方式与人工核查命令；`status.capabilities` 增加 `callGraphTemplate: "not-analyzed"`。
+
+### 改变
+
+- `status.capabilities.callGraph` 由 `static-ts` 改为 `static-ts+vue-script`，明确模板调用不在承诺范围内。
+- `deps --type call` 的 note 改为「覆盖 TS/TSX 与 Vue `<script>`，模板调用未分析」。
+- 版本号统一为 0.1.3（根 workspace 与 4 个子包、内部依赖、lockfile）。
+
+### 测试与文档
+
+- 新增 `F20-vue-script-calls` 夹具与 `vue-calls.test.ts`：script setup、普通 `<script>`、composable、导入别名、跨 `.vue` 调用、模板调用拦截、unresolved callee、references/calls 分离、构建确定性与 12.2 增量/全量等价门禁。
+- 更新 `docs/24-implementation-status.md` §24.4 第 7 条、`README.md`、`docs/README.md`；模板调用仍不实现，作为盲区显式声明。
+
 ## 0.1.2 — 2026-12-10（多 Root 资源感知并行）
 
 ### 新增

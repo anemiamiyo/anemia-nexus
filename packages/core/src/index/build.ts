@@ -105,6 +105,7 @@ import { buildSurface } from '../surface/builder.js';
 import { writeSurface } from '../surface/store.js';
 import type { SurfaceRootSnapshot } from '../surface/types.js';
 import { buildGraph, type GraphBuildResult } from '../graph/builder.js';
+import { collectVueScriptCalls, type VueCallCandidate } from '../graph/calls.js';
 import {
   CrossRootResolver,
   loadWorkspaceRootInfo,
@@ -676,6 +677,7 @@ async function analyzeRoot(
   let vueComponentDrafts: ComponentDraft[] = [];
   let vueDeclarationFilteredInternal = 0;
   let vueMapping: VueMappingResult | null = null;
+  let vueScriptCalls: VueCallCandidate[] = [];
   let tsIndex: ScipIndexData | null = null;
   let shadowDocuments: ScipDocument[] = [];
   let vueFilteredByFile = new Map<string, number>();
@@ -756,6 +758,17 @@ async function analyzeRoot(
         vueComponentDrafts = collected.components;
         vueDeclarationFilteredInternal = collected.filteredInternal;
         vueFilteredByFile = collected.filteredInternalByFile;
+        if (!flags.disableCalls) {
+          // Extract while the shadow program is still alive; only the mapped
+          // `.vue` candidates survive the cleanup below.
+          vueScriptCalls = collectVueScriptCalls({
+            program: shadowProgram,
+            projectRoot: options.projectRoot,
+            rootAbs,
+            projections,
+            shadowAbsoluteByProjectPath: shadow.shadowAbsoluteByProjectPath,
+          });
+        }
         if (collected.errors.length > 0) {
           degraded.push('vue-projection-failed');
           for (const error of collected.errors) vueErrors.push(error);
@@ -904,6 +917,7 @@ async function analyzeRoot(
       unmappedSymbols: mapping.stats.unmapped,
     },
     skipCalls: flags.disableCalls,
+    vueScriptCalls,
   });
   const graphMs = Date.now() - graphStarted;
   if (graph.warnings.length > 0) degraded.push('architecture-warnings');

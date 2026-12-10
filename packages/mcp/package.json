@@ -1,6 +1,6 @@
 {
   "name": "anemia-mcp",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "type": "module",
   "description": "MCP server for Anemia Nexus (8 tools, stdio)",
@@ -22,7 +22,7 @@
   "sideEffects": false,
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",
-    "anemia-core": "0.1.2",
+    "anemia-core": "0.1.3",
     "zod": "4.6.7"
   },
   "scripts": {

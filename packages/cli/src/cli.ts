@@ -334,7 +334,7 @@ export function buildProgram(): Command {
   program
     .name('nex')
     .description(
-      'Anemia Nexus — deterministic index for change audit and API governance (0.1.2 preview)',
+      'Anemia Nexus — deterministic index for change audit and API governance (0.1.3 preview)',
     )
     .version(
       versionString({ projectRoot: process.cwd() }),
@@ -1717,7 +1717,7 @@ Compatibility aliases (not shown above):
   agents       -> print agents
   skill        -> print skill
 
-0.1.2 provides: init, build, update, status, doctor, symbol, references, search, deps, api-snapshot, api-diff, impact, preflight, postflight, verify, context, similar, audit-duplicates, print, mcp.
+0.1.3 provides: init, build, update, status, doctor, symbol, references, search, deps, api-snapshot, api-diff, impact, preflight, postflight, verify, context, similar, audit-duplicates, print, mcp.
 Other commands return E24 "not provided"; they never return fake data.
 `,
   );

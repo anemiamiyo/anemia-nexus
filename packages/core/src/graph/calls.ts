@@ -1,9 +1,17 @@
+import path from 'node:path';
+
 import ts from 'typescript';
 
 import type { CallRecord, Confidence, DeclarationRecord, RelationClass } from '../model.js';
 import { ANALYZER_VERSION } from '../index/analyzer.js';
 import { isInside, relativePosix } from '../util/paths.js';
 import type { IdentityAssignment } from '../index/mapping.js';
+import {
+  generatedToSource,
+  isInsideTemplate,
+  offsetToPosition,
+  type VueProjection,
+} from '../vue/project.js';
 
 export interface CallExtractionInput {
   program: ts.Program;
@@ -11,6 +19,8 @@ export interface CallExtractionInput {
   projectRoot: string;
   rootAbs: string;
   assignments: readonly IdentityAssignment[];
+  /** Call candidates already extracted from Vue shadow programs (docs/08 8.1). */
+  vueScriptCalls?: readonly VueCallCandidate[];
 }
 
 export interface CallExtractionResult {
@@ -104,12 +114,7 @@ function symbolIdForDeclaration(
   return { symbolId, path: relative };
 }
 
-function resolvedSymbolId(
-  checker: ts.TypeChecker,
-  expression: ts.Expression,
-  projectRoot: string,
-  index: DeclarationIndex,
-): { symbolId: string | null; path: string | null; symbol: ts.Symbol | null } {
+function calleeSymbolOf(checker: ts.TypeChecker, expression: ts.Expression): ts.Symbol | null {
   let symbol: ts.Symbol | undefined;
   if (ts.isPropertyAccessExpression(expression)) {
     symbol = checker.getSymbolAtLocation(expression.name);
@@ -121,7 +126,7 @@ function resolvedSymbolId(
   } else {
     symbol = checker.getSymbolAtLocation(expression);
   }
-  if (symbol === undefined) return { symbolId: null, path: null, symbol: null };
+  if (symbol === undefined) return null;
   let target = symbol;
   if ((target.flags & ts.SymbolFlags.Alias) !== 0) {
     try {
@@ -130,6 +135,17 @@ function resolvedSymbolId(
       // unresolved alias: keep the original symbol
     }
   }
+  return target;
+}
+
+function resolvedSymbolId(
+  checker: ts.TypeChecker,
+  expression: ts.Expression,
+  projectRoot: string,
+  index: DeclarationIndex,
+): { symbolId: string | null; path: string | null; symbol: ts.Symbol | null } {
+  const target = calleeSymbolOf(checker, expression);
+  if (target === null) return { symbolId: null, path: null, symbol: null };
   for (const declaration of target.declarations ?? []) {
     const mapped = symbolIdForDeclaration(declaration, projectRoot, index);
     if (mapped.symbolId !== null) {
@@ -173,6 +189,140 @@ function relationFor(resolution: Confidence): RelationClass {
   if (resolution === 'direct' || resolution === 'typed') return 'certain';
   if (resolution === 'heuristic') return 'heuristic';
   return 'dynamic-unresolved';
+}
+
+/** Project-relative source anchor of a callee declaration. */
+export interface VueCallAnchor {
+  path: string;
+  nameLine: number;
+  nameCol: number;
+}
+
+/**
+ * One `CallExpression`/`NewExpression` found in a Vue shadow program and mapped
+ * back to `.vue` source coordinates. Symbol identity is resolved later against
+ * `IdentityAssignment[]`, because assignments are computed after the shadow
+ * program has been released (docs/04-architecture.md 4.1.1).
+ */
+export interface VueCallCandidate {
+  callerFile: string;
+  /** UTF-16 offset of the callee expression in the `.vue` source. */
+  sourceOffset: number;
+  line: number;
+  col: number;
+  calleeName: string | null;
+  dynamicReason: string | null;
+  calleeAnchors: readonly VueCallAnchor[];
+  symbolFound: boolean;
+  hasDeclarations: boolean;
+}
+
+export interface VueCallExtractionInput {
+  program: ts.Program;
+  projectRoot: string;
+  rootAbs: string;
+  projections: readonly VueProjection[];
+  /** Project-relative `.vue` path -> absolute shadow implementation file. */
+  shadowAbsoluteByProjectPath: ReadonlyMap<string, string>;
+}
+
+function shadowDeclarationAnchor(
+  declaration: ts.Declaration,
+  input: VueCallExtractionInput,
+  shadowToProjection: ReadonlyMap<string, VueProjection>,
+): VueCallAnchor | null {
+  const nameNode = nameNodeOf(declaration);
+  if (nameNode === null) return null;
+  const declarationFile = declaration.getSourceFile();
+  const absolute = path.resolve(declarationFile.fileName);
+  let projection = shadowToProjection.get(absolute);
+  if (projection === undefined && absolute.endsWith('.d.vue.ts')) {
+    projection = shadowToProjection.get(path.resolve(absolute.replace(/\.d\.vue\.ts$/, '.vue.ts')));
+  }
+  if (projection !== undefined) {
+    const sourceOffset = generatedToSource(projection, nameNode.getStart(declarationFile));
+    if (sourceOffset === null || isInsideTemplate(projection, sourceOffset)) return null;
+    const position = offsetToPosition(projection.sourceLineStarts, sourceOffset);
+    return { path: projection.path, nameLine: position.line, nameCol: position.col };
+  }
+  if (declarationFile.isDeclarationFile || !isInside(input.rootAbs, declarationFile.fileName)) {
+    return null;
+  }
+  const position = declarationFile.getLineAndCharacterOfPosition(
+    nameNode.getStart(declarationFile),
+  );
+  return {
+    path: relativePosix(input.projectRoot, declarationFile.fileName),
+    nameLine: position.line + 1,
+    nameCol: position.character,
+  };
+}
+
+/**
+ * Walks only the shadow implementation files (`<vue>.vue.ts`) for script calls
+ * and maps each callee expression back to `.vue` source coordinates. Template
+ * expressions are rejected via `isInsideTemplate`; compiler-generated helpers
+ * fail `generatedToSource` and are skipped. docs/08 8.1: no call edge may be
+ * invented for template code.
+ */
+export function collectVueScriptCalls(input: VueCallExtractionInput): VueCallCandidate[] {
+  const projectionByPath = new Map(input.projections.map((entry) => [entry.path, entry]));
+  const shadowToProjection = new Map<string, VueProjection>();
+  for (const [projectPath, absolute] of input.shadowAbsoluteByProjectPath) {
+    const projection = projectionByPath.get(projectPath);
+    if (projection !== undefined) shadowToProjection.set(path.resolve(absolute), projection);
+  }
+  const checker = input.program.getTypeChecker();
+  const candidates: VueCallCandidate[] = [];
+  const seen = new Set<string>();
+
+  for (const projection of input.projections) {
+    const shadowAbsolute = input.shadowAbsoluteByProjectPath.get(projection.path);
+    if (shadowAbsolute === undefined) continue;
+    const sourceFile = input.program.getSourceFile(shadowAbsolute);
+    if (sourceFile === undefined) continue;
+    const stack: ts.Node[] = [sourceFile];
+    while (stack.length > 0) {
+      const node = stack.pop() as ts.Node;
+      const isCall =
+        (ts.isCallExpression(node) || ts.isNewExpression(node)) &&
+        !(ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword);
+      if (isCall) {
+        const call = node as ts.CallExpression | ts.NewExpression;
+        const expression = call.expression;
+        const sourceOffset = generatedToSource(projection, expression.getStart(sourceFile));
+        if (sourceOffset !== null && !isInsideTemplate(projection, sourceOffset)) {
+          const key = `${projection.path}\u0000${sourceOffset}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            const position = offsetToPosition(projection.sourceLineStarts, sourceOffset);
+            const symbol = calleeSymbolOf(checker, expression);
+            const anchors: VueCallAnchor[] = [];
+            for (const declaration of symbol?.declarations ?? []) {
+              const anchor = shadowDeclarationAnchor(declaration, input, shadowToProjection);
+              if (anchor !== null) anchors.push(anchor);
+            }
+            candidates.push({
+              callerFile: projection.path,
+              sourceOffset,
+              line: position.line,
+              col: position.col,
+              calleeName: expressionName(expression),
+              dynamicReason: isDynamicCallee(expression),
+              calleeAnchors: anchors,
+              symbolFound: symbol !== null,
+              hasDeclarations: (symbol?.declarations?.length ?? 0) > 0,
+            });
+          }
+        }
+      }
+      const children = node.getChildren(sourceFile);
+      for (let index = children.length - 1; index >= 0; index -= 1) {
+        stack.push(children[index] as ts.Node);
+      }
+    }
+  }
+  return candidates;
 }
 
 /**
@@ -305,6 +455,85 @@ export function extractCalls(input: CallExtractionInput): CallExtractionResult {
         stack.push(children[indexChild] as ts.Node);
       }
     }
+  }
+
+  for (const candidate of input.vueScriptCalls ?? []) {
+    const callerFile = candidate.callerFile;
+    const declarations = index.byPath.get(callerFile);
+    const caller = findEnclosing(declarations, candidate.sourceOffset);
+    const callerSymbolId =
+      caller === null
+        ? null
+        : (index.byAnchor.get(anchorKey(callerFile, caller.nameLine, caller.nameCol)) ?? null);
+    let resolution: Confidence;
+    let calleeSymbolId: string | null = null;
+    let calleeFile: string | null = null;
+    let reason: string | null = null;
+    if (candidate.dynamicReason !== null) {
+      resolution = 'unresolved';
+      reason = candidate.dynamicReason;
+    } else {
+      let matched: { symbolId: string; path: string } | null = null;
+      for (const anchor of candidate.calleeAnchors) {
+        const symbolId = index.byAnchor.get(
+          anchorKey(anchor.path, anchor.nameLine, anchor.nameCol),
+        );
+        if (symbolId !== undefined) {
+          matched = { symbolId, path: anchor.path };
+          break;
+        }
+      }
+      if (matched !== null) {
+        calleeSymbolId = matched.symbolId;
+        calleeFile = matched.path;
+        resolution = calleeFile === callerFile ? 'direct' : 'typed';
+      } else if (candidate.symbolFound && candidate.hasDeclarations) {
+        // The declaration exists but the identity index cannot map it (for
+        // example a function-local declaration). Skip rather than invent a
+        // call edge; docs/08 8.1 "宁可少给，也不能错给".
+        continue;
+      } else {
+        const candidates =
+          candidate.calleeName === null
+            ? []
+            : (index.byNameByPath.get(callerFile)?.get(candidate.calleeName) ?? []);
+        if (candidates.length === 1) {
+          const declaration = candidates[0] as DeclarationRecord;
+          calleeSymbolId =
+            index.byAnchor.get(anchorKey(callerFile, declaration.nameLine, declaration.nameCol)) ??
+            null;
+          calleeFile = declaration.path;
+          resolution = calleeSymbolId === null ? 'unresolved' : 'heuristic';
+          if (resolution === 'unresolved') reason = 'unresolved-symbol';
+        } else {
+          resolution = 'unresolved';
+          reason = 'unresolved-symbol';
+        }
+      }
+    }
+    if (calleeSymbolId === null && resolution !== 'unresolved') continue;
+    const relationClass = relationFor(resolution);
+    if (resolution === 'unresolved') unresolved += 1;
+    byResolution[resolution] += 1;
+    calls.push({
+      callerSymbolId,
+      calleeSymbolId,
+      callerFile,
+      calleeFile,
+      line: candidate.line,
+      col: candidate.col,
+      resolution,
+      relationClass,
+      confidence: resolution,
+      analysisEngine: 'vue-script',
+      unresolvedReason: reason,
+      evidence: {
+        sourceOfTruth: 'vue-script',
+        analysisVersion: ANALYZER_VERSION.typescript,
+        constraints: ['vue-script-ast', 'types-resolved'],
+        missReason: reason,
+      },
+    });
   }
 
   calls.sort((left, right) => {

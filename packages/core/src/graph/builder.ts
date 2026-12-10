@@ -11,7 +11,7 @@ import { isStyleLanguage } from '../discovery/scan.js';
 import type { IdentityAssignment } from '../index/mapping.js';
 import { ArchitectureIndex } from './architecture.js';
 import { buildBlindSpots } from './blindspots.js';
-import { extractCalls, type CallExtractionResult } from './calls.js';
+import { extractCalls, type CallExtractionResult, type VueCallCandidate } from './calls.js';
 import { extractDependencies, extractVueScriptDependencies } from './dependencies.js';
 import { extractStyleDependencies, type StyleExtractionResult } from './style.js';
 import type { CrossRootResolver } from './cross-root.js';
@@ -39,6 +39,12 @@ export interface GraphBuildInput {
   };
   /** Degradation level 1: keep references/dependencies, drop the call graph. */
   skipCalls?: boolean;
+  /**
+   * Calls extracted from Vue shadow programs while those programs were alive.
+   * Only `<script>`/`<script setup>` calls are present; template calls are
+   * never extracted (docs/08-relations.md 8.1, docs/24 §24.4).
+   */
+  vueScriptCalls?: readonly VueCallCandidate[];
 }
 
 export interface GraphBuildResult {
@@ -124,6 +130,7 @@ export function buildGraph(input: GraphBuildInput): GraphBuildResult {
           projectRoot: input.projectRoot,
           rootAbs: input.rootAbs,
           assignments: input.assignments,
+          vueScriptCalls: input.vueScriptCalls,
         });
 
   const symbolCountByPath = new Map<string, number>();
@@ -160,6 +167,7 @@ export function buildGraph(input: GraphBuildInput): GraphBuildResult {
     filesFailed: input.coverage.filesFailed,
     unmappedSymbols,
     symbolCountByPath,
+    vueFiles: vueFiles.map((file) => file.path),
   });
 
   return {

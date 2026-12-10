@@ -2,7 +2,7 @@
 
 **把“这次改动会影响谁”变成能核对的事实**：一个面向 TypeScript / Vue 仓库的确定性索引、变更审计与 API 治理工具。
 
-> **版本 0.1.2（预览版，不是正式版）**。包仍是 `private`，发布流程未启用；接口和输出可能继续调整。0.1.2 新增多 Root 资源感知并行构建（默认 `resources.concurrency: "auto"`），变更见 [`CHANGELOG.md`](CHANGELOG.md)。项目用 Node.js ≥ 22.16.0，默认离线，除 `.nexus/` 外不写项目文件。
+> **版本 0.1.3（预览版，不是正式版）**。包仍是 `private`，发布流程未启用；接口和输出可能继续调整。0.1.3 新增 Vue `<script>` / `<script setup>` 静态调用边（Vue 模板调用仍不在范围内，已作为盲区显式声明），并包含 0.1.2 的多 Root 资源感知并行构建。变更见 [`CHANGELOG.md`](CHANGELOG.md)。项目用 Node.js ≥ 22.16.0，默认离线，除 `.nexus/` 外不写项目文件。
 
 ---
 
@@ -121,12 +121,13 @@ nex search trim --path "src/utils/**" --type fn
 ## 边界
 
 - 支持 TypeScript、TSX、Vue 3 SFC、JSON 与常见配置文件；CSS/SCSS/Less 只做文件级依赖，不做选择器。
+- 静态调用图覆盖 TS/TSX 与 Vue `<script>` / `<script setup>`；Vue 模板表达式（事件绑定、插值、`v-*`）不产调用边，并作为盲区声明。
 - 不做 IDE、不做 LSP、不做运行时探针、不做代码生成或自动修复。
 - “零漏报”只适用于 `certain` 关系，且只在覆盖完整、分析成功的文件上成立；**“未发现引用”不等于“确认不存在引用”**。
 - 增量粒度是 root，不是文件；10k 行夹具上单文件增量仍超过 2s 目标，查询 p95 也超过 30ms 目标（详见 [`docs/24-implementation-status.md`](docs/24-implementation-status.md)）。
 - 多 root 默认并行，但 2–4 个极小 root 时子进程固定开销可能抵消收益；可用 `--serial` / `--concurrency 1` 退出并行。
 - 50k/300k/1M 行档未验证，不把 10k 的结果外推。
-- 4 个 workspace 包仍为 `private: true`，`0.1.2` 不是稳定发布版。
+- 4 个 workspace 包仍为 `private: true`，`0.1.3` 不是稳定发布版。
 
 ## 开发
 
@@ -156,7 +157,7 @@ node packages/cli/dist/main.js status --format pretty
 - [`docs/07-code-search.md`](docs/07-code-search.md)：检索能力。
 - [`docs/14-agent-integration.md`](docs/14-agent-integration.md)：MCP 工具与 Agent 接入纪律。
 - [`docs/24-implementation-status.md`](docs/24-implementation-status.md)：实现状态、性能摘要与已知限制。
-- [`CHANGELOG.md`](CHANGELOG.md)：0.1.0–0.1.2 变更摘要。
+- [`CHANGELOG.md`](CHANGELOG.md)：0.1.0–0.1.3 变更摘要。
 
 ## 许可
 

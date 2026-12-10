@@ -8,7 +8,7 @@
 
 ## 24.1 阶段结论
 
-Phase 00–07 已完成；Phase 08（多 Root 资源感知并行）已作为 0.1.2 的功能任务交付。产品以 **0.1.2 预览版**交付（4 个 workspace 包仍为 `private`）。0.1.1 / 0.1.2 变更见 `CHANGELOG.md`。
+Phase 00–07 已完成；Phase 08（多 Root 资源感知并行）已作为 0.1.2 的功能任务交付；0.1.3 交付 Vue `<script>` / `<script setup>` 调用边（模板调用仍不实现，见 §24.4 第 7 条）。产品以 **0.1.3 预览版**交付（4 个 workspace 包仍为 `private`）。0.1.1–0.1.3 变更见 `CHANGELOG.md`。
 
 | 阶段 | 范围 | 结论 | 关键证据 |
 |---|---|---|---|
@@ -70,7 +70,7 @@ Phase 00–07 已完成；Phase 08（多 Root 资源感知并行）已作为 0.1
 4. **进程内降级峰值不可按 root 归属**：多个 root 共享同一 V8 堆，`manifest.memory.peakRssMB` 与 `resources.peakRssMBGlobal` 是进程级读数；该模式只做进程级保守准入，不据此触发 per-root 降级阶梯。子进程模式按 worker 自身 RSS 归属。
 5. **Windows 跨进程实时 RSS 不假设可用**：使用历史峰值、worker 上报与完成后校准，不轮询任意子进程的实时 RSS；估算可能保守或滞后。
 6. **大仓库未验证**：只测到 10k 行；50k / 300k / 1M 行档没有实测记录，不能外推；Phase 08 并行只测到 8 个 root 的合成项目。
-7. **Vue 调用图未实现**：静态调用边只覆盖 TS/TSX；Vue `<script>` 与模板表达式不产调用边，避免伪造。
+7. **Vue 调用图仅覆盖 `<script>`**（0.1.3 更新）：静态调用边覆盖 TS/TSX 与 Vue `<script>` / `<script setup>`（`analysisEngine = vue-script`）；模板表达式（`@click`、`{{ foo() }}`、`v-*` 中的调用）仍不产调用边，并作为 `out-of-scope` 盲区显式声明。函数内局部声明与跨 `.vue` 命名导出在 references 侧的映射仍可能缺失；调用边只在 checker 能解析到项目内声明时输出，无法映射时按 `unresolved` 或跳过处理，不伪造。
 8. **样式能力是文件级**：只做 CSS/SCSS/Less 文件依赖与字面量路径解析，不做选择器、类名消费方或完整 Sass 语义；实现使用有限扫描器，未引入 postcss-scss / postcss-less。
 9. **查询期新鲜度有 stat 快路径**：path/size/mtime 未变时跳过内容哈希；若外部工具保留 size 与 mtime 改写内容，可能暂时误判 `fresh`，直到下一次 `update` / `build`。
 10. **MCP 边界**：`refresh` 只增量，超过 200 文件、全局重建或持锁时拒绝并提示走 CLI；`--read-only` 只注册 7 个工具；watch 依赖平台递归监听，事件只作信号，不承诺零丢事件。
@@ -86,6 +86,7 @@ Phase 00–07 已完成；Phase 08（多 Root 资源感知并行）已作为 0.1
 |---|---|
 | 变更摘要 | `CHANGELOG.md` |
 | 多 Root 并行实施报告 | `docs/phase-08-multi-root-parallel-build-report.md` |
+| Vue `<script>` 调用图夹具与门禁 | `fixtures/F20-vue-script-calls`、`packages/core/test/vue-calls.test.ts` |
 | 发布验证（12 项） | `docs/release/0.0.0.md` |
 | 0.1.0 预览版说明 | `docs/release/0.1.0-preview.md` |
 | 架构与契约 | `docs/01`–`docs/23`、`appendix-a-d.md` |

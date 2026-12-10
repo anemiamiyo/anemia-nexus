@@ -58,7 +58,8 @@ describe('F01 build and queries', () => {
       expect(status.staleness).toBe('fresh');
       expect(status.capabilities.styleDependency).toBe('file-level');
       expect(status.capabilities.dependencyGraph).toBe('file-level');
-      expect(status.capabilities.callGraph).toBe('static-ts');
+      expect(status.capabilities.callGraph).toBe('static-ts+vue-script');
+      expect(status.capabilities.callGraphTemplate).toBe('not-analyzed');
       expect(status.capabilities.architectureRules).toBe('allow-list');
       expect(status.capabilities.mcpFormats).toEqual(['lines', 'json']);
       expect(status.roots).toHaveLength(1);

@@ -1,17 +1,19 @@
 # Anemia Nexus 项目文档
 
 > **文档名称**：《Anemia Nexus》技术设计与开发任务书
-> **产品版本**：0.1.2（预览版，不是正式版；4 个包仍为 `private`）；0.1.1 / 0.1.2 变更见 `CHANGELOG.md`
+> **产品版本**：0.1.3（预览版，不是正式版；4 个包仍为 `private`）；0.1.1–0.1.3 变更见 `CHANGELOG.md`
 > **规范版本**：v1.24（已冻结）+ v1.25 实现裁定（见 `00-revision-notes.md` §0.4）
 > **基线**：v1.23 评审修订版 / v1.0 rev 29
 > **适用对象**：项目负责人、架构评审人员、AI Coding Agent
-> **文档状态**：v1.24 技术正文保持冻结；Phase 00–07 已全部实施完毕，Phase 00/01/06/07 为 `pass-with-limits`，Phase 02–05 为 `pass`。各阶段的范围裁定、任务清单与实施报告已合并为 `24-implementation-status.md`，过程原文保留在 git 历史中。产品以 0.1.2 预览版交付，尚未正式发布。
+> **文档状态**：v1.24 技术正文保持冻结；Phase 00–07 已全部实施完毕，Phase 00/01/06/07 为 `pass-with-limits`，Phase 02–05 为 `pass`。各阶段的范围裁定、任务清单与实施报告已合并为 `24-implementation-status.md`，过程原文保留在 git 历史中。产品以 0.1.3 预览版交付，尚未正式发布。
 
 > **0.1.0 实现补充（2026-12-06）**：本版新增人工终端的语义高亮与 build/update 进度条、`nex search` 的模糊检索（路径 glob、文件名通配、不完整符号），版本号统一为 0.1.0。新增行为以实现为准；`07-code-search.md`、`11-cli.md`、`14-agent-integration.md`、`15-output-contract.md` 末尾的「0.1.0 实现补充」记录具体口径，不修改冻结正文。
 
 > **0.1.1 文档整理（2026-12-10）**：命令参数表已按实际 `--help` 校正；`status --json-schema` 自 0.1.1 起提供；阶段目录 `phase-00/` … `phase-07/` 已移除，结论与限制集中到 `24-implementation-status.md`。行为修复见 `CHANGELOG.md`。
 
 > **0.1.2 多 Root 并行（2026-12-10）**：`resources.concurrency` 默认 `"auto"`；多 root 默认子进程优先并行，子进程不可创建时自动降级为进程内受限并发；`build` / `update` 新增 `--concurrency <1..32>`，`--serial` 始终优先。实施与验证见 `phase-08-multi-root-parallel-build-report.md`，限制见 `24-implementation-status.md` §24.4。
+
+> **0.1.3 Vue `<script>` 调用图（2026-12-10）**：静态调用边新增 Vue `<script>` / `<script setup>`（`analysisEngine = vue-script`），模板表达式调用仍不提取，并作为「Vue template calls not analyzed」盲区显式声明；`status.capabilities.callGraph = "static-ts+vue-script"`、`callGraphTemplate = "not-analyzed"`。限制见 `24-implementation-status.md` §24.4 第 7 条。
 
 本目录是 Anemia Nexus 的技术规范主体。第 1–23 章与附录由任务书按章节拆分，**技术内容原文照录**；各章末尾的「实现补充/裁定」与 `24-implementation-status.md` 是新增的实现记录，不修改冻结正文。
 

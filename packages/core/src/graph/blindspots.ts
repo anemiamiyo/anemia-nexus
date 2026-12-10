@@ -11,6 +11,8 @@ export interface BlindSpotInput {
   filesFailed: readonly string[];
   unmappedSymbols: number;
   symbolCountByPath: ReadonlyMap<string, number>;
+  /** Project-relative `.vue` paths scanned in this root. */
+  vueFiles: readonly string[];
 }
 
 function sumSymbols(
@@ -104,6 +106,22 @@ export function buildBlindSpots(input: BlindSpotInput): BlindSpot[] {
         'sum of indexed declarations in caller files; callee symbol set cannot be bounded without runtime information',
       manualCheckHint: 'nex deps --type call <symbol> --explain  # inspect dynamic callees',
       sample: callFiles,
+      sourceQuery: 'nex deps --type call <symbol>',
+    }),
+  );
+
+  const vueFiles = new Set(input.vueFiles);
+  output.push(
+    make({
+      category: 'code',
+      missReason: 'out-of-scope',
+      affectedFiles: vueFiles.size,
+      potentiallyAffectedSymbols: null,
+      estimateMethod:
+        'Vue template expressions are not analyzed; the callee set reachable only from templates cannot be bounded',
+      manualCheckHint:
+        'nex deps --type call <symbol>  # covers TS/TSX and Vue <script>/<script setup> only; inspect nex references for template call sites',
+      sample: vueFiles,
       sourceQuery: 'nex deps --type call <symbol>',
     }),
   );
