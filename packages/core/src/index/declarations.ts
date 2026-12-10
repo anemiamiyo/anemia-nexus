@@ -58,7 +58,13 @@ function memberStructuralText(member: ts.Node, sf: ts.SourceFile): string {
   return `${kindOfName(member)}:${name}:${typeText}:${modifierFlags(member)}`;
 }
 
-function structuralText(node: ts.Node, sf: ts.SourceFile): string {
+/**
+ * Tokenized structural text of a declaration. Function-like declarations stop
+ * at the body start, class/interface stop at the member signatures, everything
+ * else uses the full node text. `structuralFingerprint` (and therefore
+ * `symbolId`) is derived from exactly this string.
+ */
+export function declarationStructuralText(node: ts.Node, sf: ts.SourceFile): string {
   if (ts.isClassDeclaration(node) || ts.isInterfaceDeclaration(node)) {
     const headerEnd =
       node.members.length > 0 ? (node.members[0] as ts.Node).getStart(sf) : node.getEnd();
@@ -82,6 +88,31 @@ function structuralText(node: ts.Node, sf: ts.SourceFile): string {
   return tokenize(node.getText(sf));
 }
 
+/**
+ * Tokenized text of the parts of a declaration that are not a function body:
+ * the header for function-like declarations, the header plus member signatures
+ * for types/classes, and `name: type` (initializer excluded) for variables.
+ * Used by the experimental file fast path to prove that no exported signature
+ * changed while a function body did.
+ */
+export function declarationSignatureText(
+  node: ts.Node,
+  nameNode: ts.Node | null,
+  sf: ts.SourceFile,
+): string {
+  if (ts.isVariableStatement(node)) {
+    const declaration =
+      nameNode !== null && ts.isVariableDeclaration(nameNode.parent) ? nameNode.parent : null;
+    const owner = declaration ?? node;
+    const end =
+      declaration?.initializer !== undefined
+        ? declaration.initializer.getStart(sf)
+        : owner.getEnd();
+    return tokenize(sf.text.slice(owner.getStart(sf), end));
+  }
+  return declarationStructuralText(node, sf);
+}
+
 function declarationName(node: ts.Node): ts.Node | null {
   if (
     ts.isFunctionDeclaration(node) ||
@@ -102,6 +133,25 @@ function declarationName(node: ts.Node): ts.Node | null {
   return null;
 }
 
+/**
+ * Per-file declaration collection (docs/05-data-model.md 5.2). Extracted from
+ * the program walk so the experimental file fast path can measure a single
+ * file without building a full program; `collectDeclarations` keeps using it,
+ * so both callers share one definition of "what a declaration is".
+ */
+export interface DeclarationSourceContext {
+  rootId: string;
+  /** Project-relative POSIX path. */
+  path: string;
+  sourceHash: string;
+}
+
+export interface CollectedDeclaration {
+  declaration: DeclarationRecord;
+  node: ts.Node;
+  nameNode: ts.Node;
+}
+
 interface AddContext {
   sf: ts.SourceFile;
   rootId: string;
@@ -109,7 +159,7 @@ interface AddContext {
   sourceHash: string;
   isBarrel: boolean;
   ordinalCounters: Map<string, number>;
-  declarations: DeclarationRecord[];
+  collected: CollectedDeclaration[];
 }
 
 function addDeclaration(
@@ -153,33 +203,37 @@ function addDeclaration(
   const syntaxContextHash = sha256Hex(
     `${context.path}|${exported}|${isDefault}|${context.isBarrel}|${container}`,
   );
-  const structure = structuralText(node, sf);
-  context.declarations.push({
-    rootId: context.rootId,
-    path: context.path,
-    name,
-    nameChain,
-    kind,
-    startLine: startPos.line + 1,
-    startCol: startPos.character,
-    endLine: endPos.line + 1,
-    endCol: endPos.character,
-    nameLine: namePos.line + 1,
-    nameCol: namePos.character,
-    startOffset: start,
-    endOffset: end,
-    signature: truncate(structure),
-    structuralFingerprint: sha256Hex(structure),
-    containerLocatorKey: containerLocator,
-    overloadOrdinal: ordinal,
-    isExported: visible,
-    isDefault,
-    exportKind: isDefault ? 'default' : exported ? 'named' : 'none',
-    visibility,
-    isTypeOnly: kind === 'interface' || kind === 'type',
-    isAnonymous: anonymous,
-    syntaxContextHash,
-    sourceHash: context.sourceHash,
+  const structure = declarationStructuralText(node, sf);
+  context.collected.push({
+    node,
+    nameNode,
+    declaration: {
+      rootId: context.rootId,
+      path: context.path,
+      name,
+      nameChain,
+      kind,
+      startLine: startPos.line + 1,
+      startCol: startPos.character,
+      endLine: endPos.line + 1,
+      endCol: endPos.character,
+      nameLine: namePos.line + 1,
+      nameCol: namePos.character,
+      startOffset: start,
+      endOffset: end,
+      signature: truncate(structure),
+      structuralFingerprint: sha256Hex(structure),
+      containerLocatorKey: containerLocator,
+      overloadOrdinal: ordinal,
+      isExported: visible,
+      isDefault,
+      exportKind: isDefault ? 'default' : exported ? 'named' : 'none',
+      visibility,
+      isTypeOnly: kind === 'interface' || kind === 'type',
+      isAnonymous: anonymous,
+      syntaxContextHash,
+      sourceHash: context.sourceHash,
+    },
   });
 }
 
@@ -192,8 +246,271 @@ function memberKind(member: ts.Node): SymbolKind | null {
 
 /**
  * Collects project-level declarations (top level, class/interface members,
- * namespace members). Function-local declarations are intentionally excluded.
- * The traversal uses an explicit stack (no recursion).
+ * namespace members) for one source file. Function-local declarations are
+ * intentionally excluded. The traversal uses an explicit stack (no recursion).
+ */
+export function collectDeclarationNodesFromSourceFile(
+  sf: ts.SourceFile,
+  input: DeclarationSourceContext,
+): CollectedDeclaration[] {
+  const collected: CollectedDeclaration[] = [];
+  const isBarrel =
+    sf.statements.length > 0 &&
+    sf.statements.every(
+      (statement) =>
+        ts.isImportDeclaration(statement) ||
+        ts.isExportDeclaration(statement) ||
+        ts.isExportAssignment(statement),
+    );
+  const context: AddContext = {
+    sf,
+    rootId: input.rootId,
+    path: input.path,
+    sourceHash: input.sourceHash,
+    isBarrel,
+    ordinalCounters: new Map<string, number>(),
+    collected,
+  };
+  const stack: PendingNode[] = [];
+  for (let index = sf.statements.length - 1; index >= 0; index -= 1) {
+    stack.push({
+      node: sf.statements[index] as ts.Node,
+      container: '',
+      containerLocator: '',
+      containerExported: false,
+    });
+  }
+
+  while (stack.length > 0) {
+    const { node, container, containerLocator, containerExported } = stack.pop() as PendingNode;
+    if (ts.isVariableStatement(node)) {
+      for (const declaration of node.declarationList.declarations) {
+        if (ts.isIdentifier(declaration.name)) {
+          addDeclaration(
+            context,
+            node,
+            declaration.name,
+            declaration.name.text,
+            'var',
+            container,
+            containerLocator,
+            false,
+            containerExported,
+          );
+        }
+      }
+      continue;
+    }
+    if (ts.isFunctionDeclaration(node)) {
+      if (node.name !== undefined) {
+        addDeclaration(
+          context,
+          node,
+          node.name,
+          node.name.text,
+          'fn',
+          container,
+          containerLocator,
+          false,
+          containerExported,
+        );
+      } else if (hasModifier(node, ts.ModifierFlags.Default)) {
+        addDeclaration(context, node, node, 'default', 'fn', container, containerLocator, true);
+      }
+      continue;
+    }
+    if (ts.isClassDeclaration(node)) {
+      if (node.name !== undefined) {
+        addDeclaration(
+          context,
+          node,
+          node.name,
+          node.name.text,
+          'class',
+          container,
+          containerLocator,
+          false,
+          containerExported,
+        );
+        const classChain = container === '' ? node.name.text : `${container}.${node.name.text}`;
+        const classLocator = `${context.path}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).character}`;
+        for (let index = node.members.length - 1; index >= 0; index -= 1) {
+          stack.push({
+            node: node.members[index] as ts.Node,
+            container: classChain,
+            containerLocator: classLocator,
+            containerExported: hasModifier(node, ts.ModifierFlags.Export),
+          });
+        }
+      } else if (hasModifier(node, ts.ModifierFlags.Default)) {
+        addDeclaration(context, node, node, 'default', 'class', container, containerLocator, true);
+      }
+      continue;
+    }
+    if (ts.isInterfaceDeclaration(node)) {
+      addDeclaration(
+        context,
+        node,
+        node.name,
+        node.name.text,
+        'interface',
+        container,
+        containerLocator,
+        false,
+        containerExported,
+      );
+      const chain = container === '' ? node.name.text : `${container}.${node.name.text}`;
+      const locator = `${context.path}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).character}`;
+      for (let index = node.members.length - 1; index >= 0; index -= 1) {
+        stack.push({
+          node: node.members[index] as ts.Node,
+          container: chain,
+          containerLocator: locator,
+          containerExported: hasModifier(node, ts.ModifierFlags.Export),
+        });
+      }
+      continue;
+    }
+    if (ts.isTypeAliasDeclaration(node)) {
+      addDeclaration(
+        context,
+        node,
+        node.name,
+        node.name.text,
+        'type',
+        container,
+        containerLocator,
+        false,
+        containerExported,
+      );
+      continue;
+    }
+    if (ts.isEnumDeclaration(node)) {
+      addDeclaration(
+        context,
+        node,
+        node.name,
+        node.name.text,
+        'enum',
+        container,
+        containerLocator,
+        false,
+        containerExported,
+      );
+      continue;
+    }
+    if (ts.isModuleDeclaration(node)) {
+      if (ts.isIdentifier(node.name)) {
+        const chain = container === '' ? node.name.text : `${container}.${node.name.text}`;
+        addDeclaration(
+          context,
+          node,
+          node.name,
+          node.name.text,
+          'ns',
+          container,
+          containerLocator,
+          false,
+          containerExported,
+        );
+        const locator = `${context.path}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).character}`;
+        if (node.body !== undefined && ts.isModuleBlock(node.body)) {
+          for (let index = node.body.statements.length - 1; index >= 0; index -= 1) {
+            stack.push({
+              node: node.body.statements[index] as ts.Node,
+              container: chain,
+              containerLocator: locator,
+              containerExported: hasModifier(node, ts.ModifierFlags.Export),
+            });
+          }
+        }
+      }
+      continue;
+    }
+    if (ts.isExportAssignment(node)) {
+      const expression = node.expression;
+      if (ts.isFunctionExpression(expression) && expression.name !== undefined) {
+        addDeclaration(
+          context,
+          expression,
+          expression.name,
+          expression.name.text,
+          'fn',
+          container,
+          containerLocator,
+          false,
+          containerExported,
+        );
+      } else if (ts.isClassExpression(expression) && expression.name !== undefined) {
+        addDeclaration(
+          context,
+          expression,
+          expression.name,
+          expression.name.text,
+          'class',
+          container,
+          containerLocator,
+          false,
+          containerExported,
+        );
+      } else if (ts.isFunctionExpression(expression) || ts.isClassExpression(expression)) {
+        addDeclaration(
+          context,
+          expression,
+          expression,
+          'default',
+          ts.isFunctionExpression(expression) ? 'fn' : 'class',
+          container,
+          containerLocator,
+          true,
+        );
+      }
+      continue;
+    }
+    const kind = memberKind(node);
+    if (kind !== null) {
+      const nameNode = declarationName(node);
+      if (
+        nameNode !== null &&
+        (ts.isIdentifier(nameNode) || ts.isStringLiteral(nameNode) || ts.isNumericLiteral(nameNode))
+      ) {
+        addDeclaration(
+          context,
+          node,
+          nameNode,
+          nameNode.text,
+          kind,
+          container,
+          containerLocator,
+          false,
+          containerExported,
+        );
+      }
+    }
+  }
+
+  collected.sort((left, right) => {
+    if (left.declaration.path !== right.declaration.path) {
+      return left.declaration.path < right.declaration.path ? -1 : 1;
+    }
+    if (left.declaration.startLine !== right.declaration.startLine) {
+      return left.declaration.startLine - right.declaration.startLine;
+    }
+    return left.declaration.startCol - right.declaration.startCol;
+  });
+  return collected;
+}
+
+export function collectDeclarationsFromSourceFile(
+  sf: ts.SourceFile,
+  input: DeclarationSourceContext,
+): DeclarationRecord[] {
+  return collectDeclarationNodesFromSourceFile(sf, input).map((entry) => entry.declaration);
+}
+
+/**
+ * Collects project-level declarations for every non-declaration source file of
+ * the program that lives inside the root.
  */
 export function collectDeclarations(
   program: ts.Program,
@@ -202,7 +519,6 @@ export function collectDeclarations(
   rootId: string,
 ): DeclarationRecord[] {
   const declarations: DeclarationRecord[] = [];
-  const ordinalCounters = new Map<string, number>();
   const sourceFiles = program
     .getSourceFiles()
     .filter((sf) => !sf.isDeclarationFile && isInside(rootAbs, sf.fileName))
@@ -211,252 +527,13 @@ export function collectDeclarations(
     );
 
   for (const sf of sourceFiles) {
-    const relative = relativePosix(projectRoot, sf.fileName);
-    const isBarrel =
-      sf.statements.length > 0 &&
-      sf.statements.every(
-        (statement) =>
-          ts.isImportDeclaration(statement) ||
-          ts.isExportDeclaration(statement) ||
-          ts.isExportAssignment(statement),
-      );
-    const context: AddContext = {
-      sf,
-      rootId,
-      path: relative,
-      sourceHash: contentHash(sf.text),
-      isBarrel,
-      ordinalCounters,
-      declarations,
-    };
-    const stack: PendingNode[] = [];
-    for (let index = sf.statements.length - 1; index >= 0; index -= 1) {
-      stack.push({
-        node: sf.statements[index] as ts.Node,
-        container: '',
-        containerLocator: '',
-        containerExported: false,
-      });
-    }
-
-    while (stack.length > 0) {
-      const { node, container, containerLocator, containerExported } = stack.pop() as PendingNode;
-      if (ts.isVariableStatement(node)) {
-        for (const declaration of node.declarationList.declarations) {
-          if (ts.isIdentifier(declaration.name)) {
-            addDeclaration(
-              context,
-              node,
-              declaration.name,
-              declaration.name.text,
-              'var',
-              container,
-              containerLocator,
-              false,
-              containerExported,
-            );
-          }
-        }
-        continue;
-      }
-      if (ts.isFunctionDeclaration(node)) {
-        if (node.name !== undefined) {
-          addDeclaration(
-            context,
-            node,
-            node.name,
-            node.name.text,
-            'fn',
-            container,
-            containerLocator,
-            false,
-            containerExported,
-          );
-        } else if (hasModifier(node, ts.ModifierFlags.Default)) {
-          addDeclaration(context, node, node, 'default', 'fn', container, containerLocator, true);
-        }
-        continue;
-      }
-      if (ts.isClassDeclaration(node)) {
-        if (node.name !== undefined) {
-          addDeclaration(
-            context,
-            node,
-            node.name,
-            node.name.text,
-            'class',
-            container,
-            containerLocator,
-            false,
-            containerExported,
-          );
-          const classChain = container === '' ? node.name.text : `${container}.${node.name.text}`;
-          const classLocator = `${relative}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).character}`;
-          for (let index = node.members.length - 1; index >= 0; index -= 1) {
-            stack.push({
-              node: node.members[index] as ts.Node,
-              container: classChain,
-              containerLocator: classLocator,
-              containerExported: hasModifier(node, ts.ModifierFlags.Export),
-            });
-          }
-        } else if (hasModifier(node, ts.ModifierFlags.Default)) {
-          addDeclaration(
-            context,
-            node,
-            node,
-            'default',
-            'class',
-            container,
-            containerLocator,
-            true,
-          );
-        }
-        continue;
-      }
-      if (ts.isInterfaceDeclaration(node)) {
-        addDeclaration(
-          context,
-          node,
-          node.name,
-          node.name.text,
-          'interface',
-          container,
-          containerLocator,
-          false,
-          containerExported,
-        );
-        const chain = container === '' ? node.name.text : `${container}.${node.name.text}`;
-        const locator = `${relative}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).character}`;
-        for (let index = node.members.length - 1; index >= 0; index -= 1) {
-          stack.push({
-            node: node.members[index] as ts.Node,
-            container: chain,
-            containerLocator: locator,
-            containerExported: hasModifier(node, ts.ModifierFlags.Export),
-          });
-        }
-        continue;
-      }
-      if (ts.isTypeAliasDeclaration(node)) {
-        addDeclaration(
-          context,
-          node,
-          node.name,
-          node.name.text,
-          'type',
-          container,
-          containerLocator,
-          false,
-          containerExported,
-        );
-        continue;
-      }
-      if (ts.isEnumDeclaration(node)) {
-        addDeclaration(
-          context,
-          node,
-          node.name,
-          node.name.text,
-          'enum',
-          container,
-          containerLocator,
-          false,
-          containerExported,
-        );
-        continue;
-      }
-      if (ts.isModuleDeclaration(node)) {
-        if (ts.isIdentifier(node.name)) {
-          const chain = container === '' ? node.name.text : `${container}.${node.name.text}`;
-          addDeclaration(
-            context,
-            node,
-            node.name,
-            node.name.text,
-            'ns',
-            container,
-            containerLocator,
-            false,
-            containerExported,
-          );
-          const locator = `${relative}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).character}`;
-          if (node.body !== undefined && ts.isModuleBlock(node.body)) {
-            for (let index = node.body.statements.length - 1; index >= 0; index -= 1) {
-              stack.push({
-                node: node.body.statements[index] as ts.Node,
-                container: chain,
-                containerLocator: locator,
-                containerExported: hasModifier(node, ts.ModifierFlags.Export),
-              });
-            }
-          }
-        }
-        continue;
-      }
-      if (ts.isExportAssignment(node)) {
-        const expression = node.expression;
-        if (ts.isFunctionExpression(expression) && expression.name !== undefined) {
-          addDeclaration(
-            context,
-            expression,
-            expression.name,
-            expression.name.text,
-            'fn',
-            container,
-            containerLocator,
-            false,
-            containerExported,
-          );
-        } else if (ts.isClassExpression(expression) && expression.name !== undefined) {
-          addDeclaration(
-            context,
-            expression,
-            expression.name,
-            expression.name.text,
-            'class',
-            container,
-            containerLocator,
-            false,
-            containerExported,
-          );
-        } else if (ts.isFunctionExpression(expression) || ts.isClassExpression(expression)) {
-          addDeclaration(
-            context,
-            expression,
-            expression,
-            'default',
-            ts.isFunctionExpression(expression) ? 'fn' : 'class',
-            container,
-            containerLocator,
-            true,
-          );
-        }
-        continue;
-      }
-      const kind = memberKind(node);
-      if (kind !== null) {
-        const nameNode = declarationName(node);
-        if (
-          nameNode !== null &&
-          (ts.isIdentifier(nameNode) ||
-            ts.isStringLiteral(nameNode) ||
-            ts.isNumericLiteral(nameNode))
-        ) {
-          addDeclaration(
-            context,
-            node,
-            nameNode,
-            nameNode.text,
-            kind,
-            container,
-            containerLocator,
-            false,
-            containerExported,
-          );
-        }
-      }
-    }
+    declarations.push(
+      ...collectDeclarationsFromSourceFile(sf, {
+        rootId,
+        path: relativePosix(projectRoot, sf.fileName),
+        sourceHash: contentHash(sf.text),
+      }),
+    );
   }
 
   declarations.sort((left, right) => {

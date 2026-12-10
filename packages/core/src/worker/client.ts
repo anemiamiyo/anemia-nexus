@@ -117,6 +117,10 @@ function sanitizedEnv(): NodeJS.ProcessEnv {
     'USERPROFILE',
     'APPDATA',
     'LOCALAPPDATA',
+    // Internal experiment switch (docs/phase-09-file-fastpath-report.md):
+    // a worker must observe the same value as the parent, otherwise a
+    // multi-root build would silently disable the fast path per root.
+    'NEXUS_FILE_FASTPATH',
   ]) {
     const value = source[key];
     if (value !== undefined) env[key] = value;

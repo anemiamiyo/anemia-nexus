@@ -93,6 +93,15 @@ import {
   type RootChangePlan,
 } from './invalidation.js';
 import { headCommit } from '../audit/git.js';
+import {
+  evaluateFastPath,
+  previousSymbolIdsFor,
+  runSingleFileScip,
+  scipDocumentMatches,
+  writeFastPathSnapshot,
+  type FastPathEvaluation,
+} from './fastpath-runtime.js';
+import { fileFastPathEnabled } from './fastpath.js';
 import { projectVueFile, type VueProjection } from '../vue/project.js';
 import {
   collectVueSymbols,
@@ -246,6 +255,19 @@ export interface BuildOptions {
   lockWaitMs?: number;
 }
 
+/**
+ * Result of the experimental narrow file fast path for one root build. It is
+ * reported as a progress/log line only: no manifest field is added by it
+ * (docs/phase-09-file-fastpath-report.md).
+ */
+export interface FastPathSummary {
+  status: 'disabled' | 'applied' | 'fallback';
+  reasonCode: string | null;
+  detail: string;
+  changedPath: string | null;
+  singleScipMs: number | null;
+}
+
 interface RootAnalysis {
   scan: ScanResult;
   tsconfigOk: boolean;
@@ -260,6 +282,9 @@ interface RootAnalysis {
   graph: GraphBuildResult;
   vue: VueAnalysisSummary;
   degraded: string[];
+  fastPath: FastPathSummary | null;
+  /** Present when the experimental flag is on and the root is cacheable. */
+  cacheableScip: { metadata: ScipIndexData['metadata']; documents: ScipDocument[] } | null;
   timings: {
     scanMs: number;
     analyzeMs: number;
@@ -609,6 +634,18 @@ function emptySurface(root: RootCandidate, warnings: string[] = []): SurfaceRoot
   };
 }
 
+/**
+ * Cheap inputs the build layer hands to `analyzeRoot` so the experimental
+ * narrow file fast path can validate the previous build state against the
+ * current one. `null` means the flag is off and the code path is untouched.
+ */
+export interface FastPathRequest {
+  rootSetHash: string;
+  tsconfigHash: string;
+  changePlan: RootChangePlan | null;
+  mode: 'full' | 'incremental';
+}
+
 async function analyzeRoot(
   root: RootCandidate,
   effective: EffectiveRootConfig,
@@ -616,6 +653,8 @@ async function analyzeRoot(
   tmpToken: string,
   startedAt: string,
   flags: DegradationFlags,
+  fastPathRequest: FastPathRequest | null = null,
+  cacheFastPathSnapshot = false,
 ): Promise<RootAnalysis> {
   const rootAbs = root.absolutePath;
   const ignore = new IgnoreMatcher(effective.ignore);
@@ -650,6 +689,51 @@ async function analyzeRoot(
     rootId: root.rootId,
     message: `${scan.files.length} files (${tsFiles.length} TS/TSX, ${vueFiles.length} Vue; ${scan.filesIgnored} ignored, ${scan.filesFailed.length} failed)`,
   });
+
+  // --- Experimental narrow file fast path: eligibility (no analysis) --------
+  let fastPathEvaluation: Extract<FastPathEvaluation, { status: 'eligible' }> | null = null;
+  let fastPathStatus: FastPathSummary['status'] | null =
+    fastPathRequest === null ? null : 'disabled';
+  let fastPathReasonCode: string | null = null;
+  let fastPathDetail = '';
+  let fastPathChangedPath: string | null = null;
+  let fastPathSingleScipMs: number | null = null;
+  if (fastPathRequest !== null && !tsconfig.ok) {
+    fastPathStatus = 'fallback';
+    fastPathReasonCode = 'old-build-mismatch';
+    fastPathDetail = 'tsconfig is not usable (syntax-only root)';
+  } else if (fastPathRequest !== null) {
+    try {
+      const evaluation = evaluateFastPath({
+        projectRoot: options.projectRoot,
+        rootId: root.rootId,
+        rootPath: root.rootPath,
+        rootSetHash: fastPathRequest.rootSetHash,
+        configHash: effective.configHash,
+        tsconfigHash: fastPathRequest.tsconfigHash,
+        changePlan: fastPathRequest.changePlan,
+        mode: fastPathRequest.mode,
+        hasVueFiles: vueFiles.length > 0,
+        previousSymbolIds: previousSymbolIdsFor(options.projectRoot, root.rootId),
+      });
+      if (evaluation.status === 'eligible') {
+        fastPathEvaluation = evaluation;
+        fastPathStatus = 'fallback';
+        fastPathReasonCode = 'scip-single-file-failed';
+        fastPathDetail = 'eligible; single-file SCIP not executed';
+        fastPathChangedPath = evaluation.changedPath;
+      } else {
+        fastPathStatus = 'fallback';
+        fastPathReasonCode = evaluation.reasonCode;
+        fastPathDetail = evaluation.detail;
+        fastPathChangedPath = evaluation.changedPath;
+      }
+    } catch (error) {
+      fastPathStatus = 'fallback';
+      fastPathReasonCode = 'fastpath-error';
+      fastPathDetail = error instanceof Error ? error.message : String(error);
+    }
+  }
 
   const analyzeStarted = Date.now();
   const scannedNames = new Set(tsFiles.map((file) => file.absolutePath));
@@ -789,14 +873,79 @@ async function analyzeRoot(
   // TS/TSX SCIP index.
   if (tsIndex === null && tsconfig.ok) {
     const scipStarted = Date.now();
-    const scipOutput = path.join(options.projectRoot, '.nexus', 'tmp', tmpToken, 'index.scip');
-    const run = await runScipIndex({
-      projectRoot: options.projectRoot,
-      rootPath: rootAbs,
-      outputPath: scipOutput,
-    });
-    tsIndex = normalizeScipPaths(readScipIndex(run.indexPath), root.rootPath);
-    scipMs = Date.now() - scipStarted;
+    if (fastPathEvaluation !== null) {
+      // Experimental narrow fast path: index only the changed file and replay
+      // the previous build's documents for every other file. Any doubt (spawn
+      // failure, document mismatch, abort) degrades to the normal full run.
+      try {
+        const fresh = await runSingleFileScip({
+          projectRoot: options.projectRoot,
+          rootAbsolutePath: rootAbs,
+          absoluteFilePath: fastPathEvaluation.absolutePath,
+          compilerOptions: (tsconfig.options ?? {}) as ts.CompilerOptions,
+          tmpDir: path.join(options.projectRoot, '.nexus', 'tmp', tmpToken, 'fastpath'),
+        });
+        if (options.signal?.aborted) {
+          throw nexusError('E20', 'build cancelled', {
+            reason: 'abort signal received during single-file SCIP',
+            suggestion: 'Re-run update; the previous committed index is untouched.',
+          });
+        }
+        const cachedDocument = fastPathEvaluation.snapshot.documents.find(
+          (document) => document.path === fastPathEvaluation?.changedPath,
+        );
+        const normalized = normalizeScipPaths(
+          {
+            metadata: fastPathEvaluation.snapshot.metadata,
+            documents: [fresh.document],
+            externalSymbols: [],
+          },
+          root.rootPath,
+        ).documents[0];
+        if (
+          cachedDocument === undefined ||
+          normalized === undefined ||
+          normalized.path !== cachedDocument.path
+        ) {
+          fastPathStatus = 'fallback';
+          fastPathReasonCode = 'scip-document-mismatch';
+          fastPathDetail = 'cached SCIP document for the changed file is missing';
+        } else if (!scipDocumentMatches(cachedDocument, normalized)) {
+          fastPathStatus = 'fallback';
+          fastPathReasonCode = 'scip-document-mismatch';
+          fastPathDetail = 'single-file SCIP resolved project definitions differently';
+        } else {
+          const documents = fastPathEvaluation.snapshot.documents.map((document) =>
+            document.path === cachedDocument.path ? normalized : document,
+          );
+          tsIndex = {
+            metadata: fastPathEvaluation.snapshot.metadata,
+            documents,
+            externalSymbols: [],
+          };
+          scipMs = Date.now() - scipStarted;
+          fastPathStatus = 'applied';
+          fastPathReasonCode = null;
+          fastPathDetail = 'per-file SCIP document replayed from the previous build';
+          fastPathSingleScipMs = fresh.durationMs;
+        }
+      } catch (error) {
+        if (options.signal?.aborted) throw error;
+        fastPathStatus = 'fallback';
+        fastPathReasonCode = 'scip-single-file-failed';
+        fastPathDetail = error instanceof Error ? error.message : String(error);
+      }
+    }
+    if (tsIndex === null) {
+      const scipOutput = path.join(options.projectRoot, '.nexus', 'tmp', tmpToken, 'index.scip');
+      const run = await runScipIndex({
+        projectRoot: options.projectRoot,
+        rootPath: rootAbs,
+        outputPath: scipOutput,
+      });
+      tsIndex = normalizeScipPaths(readScipIndex(run.indexPath), root.rootPath);
+      scipMs = Date.now() - scipStarted;
+    }
     emit(options, {
       type: 'scip',
       rootId: root.rootId,
@@ -1018,6 +1167,20 @@ async function analyzeRoot(
     graph,
     vue,
     degraded: [...new Set(degraded)].sort(),
+    fastPath:
+      fastPathStatus === null
+        ? null
+        : {
+            status: fastPathStatus,
+            reasonCode: fastPathReasonCode,
+            detail: fastPathDetail,
+            changedPath: fastPathChangedPath,
+            singleScipMs: fastPathSingleScipMs,
+          },
+    cacheableScip:
+      cacheFastPathSnapshot && vueFiles.length === 0 && tsIndex !== null
+        ? { metadata: tsIndex.metadata, documents: tsIndex.documents }
+        : null,
     timings: {
       scanMs,
       analyzeMs: Date.now() - analyzeStarted,
@@ -1122,7 +1285,52 @@ async function buildRoot(input: {
       });
     }
     updateIndexingPhase(projectRoot, root.rootId, 'analyze');
-    const analysis = await analyzeRoot(root, input.effective, options, tmpToken, startedAt, flags);
+    const fastPathEnabled = fileFastPathEnabled();
+    const fastPathRequest: FastPathRequest | null =
+      fastPathEnabled && mode === 'incremental'
+        ? {
+            rootSetHash,
+            tsconfigHash: computeTsconfigHash(
+              root.absolutePath,
+              root.tsconfigRelativePath ?? `${root.rootPath}/tsconfig.json`,
+            ),
+            changePlan,
+            mode,
+          }
+        : null;
+    if (fastPathEnabled && fastPathRequest === null) {
+      emit(options, {
+        type: 'scip',
+        rootId: root.rootId,
+        message: `fastpath-disabled reason=not-an-incremental-update mode=${mode}`,
+      });
+    }
+    const analysis = await analyzeRoot(
+      root,
+      input.effective,
+      options,
+      tmpToken,
+      startedAt,
+      flags,
+      fastPathRequest,
+      fastPathEnabled,
+    );
+    if (analysis.fastPath !== null) {
+      // Structured log only (docs/20-prohibitions.md 20.6 / phase-09 report):
+      // no manifest field is added, and nothing is printed when the internal
+      // flag is off.
+      const summary = analysis.fastPath;
+      emit(options, {
+        type: 'scip',
+        rootId: root.rootId,
+        message:
+          `fastpath-${summary.status}` +
+          (summary.reasonCode === null ? '' : ` reason=${summary.reasonCode}`) +
+          (summary.changedPath === null ? '' : ` file=${summary.changedPath}`) +
+          (summary.singleScipMs === null ? '' : ` singleScipMs=${summary.singleScipMs}`) +
+          ` detail=${summary.detail}`,
+      });
+    }
     updateIndexingPhase(projectRoot, root.rootId, 'write');
     const degraded = [...new Set(analysis.degraded)].sort();
     if (flags.disableCalls) degraded.push('calls-off');
@@ -1316,6 +1524,30 @@ async function buildRoot(input: {
     writeManifestAtomic(manifestPath(projectRoot, root.rootId), manifest);
     crashPoint('after-manifest-before-surface');
     writeSurface(projectRoot, surface);
+    if (fastPathEnabled && analysis.cacheableScip !== null) {
+      // Disposable derived data (docs/12-indexing.md 12.3.4): only written when
+      // the experimental flag is on, never read for correctness without the
+      // buildId/filesHash match, and never used to answer a query.
+      const snapshot = writeFastPathSnapshot({
+        projectRoot,
+        rootId: root.rootId,
+        manifest,
+        metadata: analysis.cacheableScip.metadata,
+        documents: analysis.cacheableScip.documents,
+        files: analysis.scan.files.map((file) => ({
+          path: file.path,
+          sourceHash: file.sourceHash,
+          absolutePath: file.absolutePath,
+        })),
+      });
+      if (!snapshot.written) {
+        emit(options, {
+          type: 'scip',
+          rootId: root.rootId,
+          message: `fastpath-cache-skipped reason=${snapshot.reason ?? 'unknown'}`,
+        });
+      }
+    }
     crashPoint('after-surface-before-workspace');
     fs.rmSync(path.join(projectRoot, '.nexus', 'tmp', tmpToken), { recursive: true, force: true });
     return {

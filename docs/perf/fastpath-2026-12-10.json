@@ -1,0 +1,241 @@
+{
+  "collectedAt": "2026-12-10T12:43:07.516Z",
+  "command": "node tools/perf/fastpath.mjs",
+  "machine": {
+    "nodeVersion": "22.16.0",
+    "os": "win32",
+    "osVersion": "Windows 10 Pro",
+    "cpuModel": "Intel(R) Core(TM) i7-10700KF CPU @ 3.80GHz",
+    "cpuCores": 16,
+    "availableMemMB": 15185
+  },
+  "results": [
+    {
+      "scenario": "P3-narrow-fastpath",
+      "loc": 1000,
+      "fileCount": 10,
+      "updates": 3,
+      "coldBuildMs": {
+        "fastpath": 2730,
+        "baseline": 2619
+      },
+      "updateWallMs": {
+        "fastpathMedian": 2693,
+        "baselineMedian": 2806,
+        "fastpathAll": [
+          2704,
+          2693,
+          2670
+        ],
+        "baselineAll": [
+          2806,
+          2882,
+          2734
+        ],
+        "speedupPct": 4
+      },
+      "fastpathStageMedian": {
+        "scanMs": 4,
+        "analyzeMs": 1632,
+        "scipMs": 840,
+        "mapMs": 11,
+        "graphMs": 20,
+        "writeMs": 60,
+        "totalMs": 1750,
+        "peakRssMB": 201.4
+      },
+      "baselineStageMedian": {
+        "scanMs": 4,
+        "analyzeMs": 1791,
+        "scipMs": 989,
+        "mapMs": 8,
+        "graphMs": 26,
+        "writeMs": 62,
+        "totalMs": 1871,
+        "peakRssMB": 197.3
+      },
+      "hitRate": {
+        "eligible": 3,
+        "fallback": 0,
+        "total": 3,
+        "ratio": 1
+      },
+      "fastpathDecisions": [
+        "[perf-fixture-10x100] fastpath-applied file=src/file0.ts singleScipMs=881 detail=per-file SCIP document replayed from the previous build",
+        "[perf-fixture-10x100] fastpath-applied file=src/file0.ts singleScipMs=769 detail=per-file SCIP document replayed from the previous build",
+        "[perf-fixture-10x100] fastpath-applied file=src/file0.ts singleScipMs=825 detail=per-file SCIP document replayed from the previous build"
+      ],
+      "nodeVersion": "22.16.0",
+      "os": "win32",
+      "osVersion": "Windows 10 Pro",
+      "cpuModel": "Intel(R) Core(TM) i7-10700KF CPU @ 3.80GHz",
+      "cpuCores": 16,
+      "availableMemMB": 15185
+    },
+    {
+      "scenario": "P3-narrow-fastpath",
+      "loc": 5000,
+      "fileCount": 50,
+      "updates": 3,
+      "coldBuildMs": {
+        "fastpath": 3542,
+        "baseline": 3511
+      },
+      "updateWallMs": {
+        "fastpathMedian": 3338,
+        "baselineMedian": 3920,
+        "fastpathAll": [
+          3283,
+          3390,
+          3338
+        ],
+        "baselineAll": [
+          3905,
+          3924,
+          3920
+        ],
+        "speedupPct": 14.8
+      },
+      "fastpathStageMedian": {
+        "scanMs": 20,
+        "analyzeMs": 1931,
+        "scipMs": 870,
+        "mapMs": 41,
+        "graphMs": 68,
+        "writeMs": 308,
+        "totalMs": 2271,
+        "peakRssMB": 221.9
+      },
+      "baselineStageMedian": {
+        "scanMs": 22,
+        "analyzeMs": 2485,
+        "scipMs": 1460,
+        "mapMs": 42,
+        "graphMs": 85,
+        "writeMs": 290,
+        "totalMs": 2810,
+        "peakRssMB": 214.3
+      },
+      "hitRate": {
+        "eligible": 3,
+        "fallback": 0,
+        "total": 3,
+        "ratio": 1
+      },
+      "fastpathDecisions": [
+        "[perf-fixture-50x100] fastpath-applied file=src/file0.ts singleScipMs=858 detail=per-file SCIP document replayed from the previous build",
+        "[perf-fixture-50x100] fastpath-applied file=src/file0.ts singleScipMs=851 detail=per-file SCIP document replayed from the previous build",
+        "[perf-fixture-50x100] fastpath-applied file=src/file0.ts singleScipMs=808 detail=per-file SCIP document replayed from the previous build"
+      ],
+      "nodeVersion": "22.16.0",
+      "os": "win32",
+      "osVersion": "Windows 10 Pro",
+      "cpuModel": "Intel(R) Core(TM) i7-10700KF CPU @ 3.80GHz",
+      "cpuCores": 16,
+      "availableMemMB": 15185
+    },
+    {
+      "scenario": "P3-narrow-fastpath",
+      "loc": 10000,
+      "fileCount": 100,
+      "updates": 3,
+      "coldBuildMs": {
+        "fastpath": 4601,
+        "baseline": 4550
+      },
+      "updateWallMs": {
+        "fastpathMedian": 4928,
+        "baselineMedian": 5928,
+        "fastpathAll": [
+          4399,
+          5008,
+          4928
+        ],
+        "baselineAll": [
+          5337,
+          5928,
+          5978
+        ],
+        "speedupPct": 16.9
+      },
+      "fastpathStageMedian": {
+        "scanMs": 37,
+        "analyzeMs": 2137,
+        "scipMs": 864,
+        "mapMs": 78,
+        "graphMs": 119,
+        "writeMs": 676,
+        "totalMs": 2969,
+        "peakRssMB": 239.5
+      },
+      "baselineStageMedian": {
+        "scanMs": 52,
+        "analyzeMs": 3285,
+        "scipMs": 1883,
+        "mapMs": 82,
+        "graphMs": 146,
+        "writeMs": 650,
+        "totalMs": 3999,
+        "peakRssMB": 227.7
+      },
+      "hitRate": {
+        "eligible": 3,
+        "fallback": 0,
+        "total": 3,
+        "ratio": 1
+      },
+      "fastpathDecisions": [
+        "[perf-fixture-100x100] fastpath-applied file=src/file0.ts singleScipMs=736 detail=per-file SCIP document replayed from the previous build",
+        "[perf-fixture-100x100] fastpath-applied file=src/file0.ts singleScipMs=871 detail=per-file SCIP document replayed from the previous build",
+        "[perf-fixture-100x100] fastpath-applied file=src/file0.ts singleScipMs=845 detail=per-file SCIP document replayed from the previous build"
+      ],
+      "nodeVersion": "22.16.0",
+      "os": "win32",
+      "osVersion": "Windows 10 Pro",
+      "cpuModel": "Intel(R) Core(TM) i7-10700KF CPU @ 3.80GHz",
+      "cpuCores": 16,
+      "availableMemMB": 15185
+    },
+    {
+      "scenario": "P3-narrow-fastpath-vue",
+      "loc": null,
+      "fileCount": null,
+      "updates": 2,
+      "coldBuildMs": {
+        "fastpath": 3580,
+        "baseline": 3394
+      },
+      "updateWallMs": {
+        "fastpathMedian": 3558,
+        "baselineMedian": 3485,
+        "fastpathAll": [
+          3413,
+          3558
+        ],
+        "baselineAll": [
+          3334,
+          3485
+        ],
+        "speedupPct": -2.1
+      },
+      "fastpathStageMedian": null,
+      "baselineStageMedian": null,
+      "hitRate": {
+        "eligible": 0,
+        "fallback": 2,
+        "total": 2,
+        "ratio": 0
+      },
+      "fastpathDecisions": [
+        "[fixture-vue-script-fastpath] fastpath-fallback reason=vue-root-requires-shadow-program file=src/helper.ts detail=root contains .vue files; the Vue shadow SCIP is per-build",
+        "[fixture-vue-script-fastpath] fastpath-fallback reason=vue-scip-full-required file=src/App.vue detail=.vue changes require the full-SFC SCIP"
+      ],
+      "nodeVersion": "22.16.0",
+      "os": "win32",
+      "osVersion": "Windows 10 Pro",
+      "cpuModel": "Intel(R) Core(TM) i7-10700KF CPU @ 3.80GHz",
+      "cpuCores": 16,
+      "availableMemMB": 15185
+    }
+  ]
+}

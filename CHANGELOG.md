@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased — 2026-12-10（窄快路径，实验性，默认关闭）
+
+### 新增
+
+- **窄快路径（方案 D）**：内部环境变量 `NEXUS_FILE_FASTPATH=1` 时，单文件 `.ts` / `.tsx` 且"仅函数体内部改动、导出/签名/import/依赖不变"的 `update` 可跳过整 root SCIP：复用上一次 committed build 的派生 SCIP document，只对变更文件运行单文件 SCIP（`--cwd` 与 compilerOptions 与全量一致），TS Program、映射、调用/依赖图、Surface 与全量快照写入仍与全量构建同源。10k 行档实测墙钟约 −17%（4928 ms vs 5928 ms）。
+- **自动回退与结构化日志**：任何条件不满足（多文件、新增/删除/重命名、`.d.ts`/`.json`/配置、签名或导出变化、函数体之外变化、旧内容不可得、快照不匹配、单文件 SCIP 失败、12.2 不确定等）都回退现有 root 级全量重建，并输出 `fastpath-applied`/`fastpath-fallback reason=<code>`/`fastpath-disabled` 之一；不新增 manifest 字段。
+
+### 说明
+
+- **不是文件级增量**：默认关闭（不设置该变量时行为与 0.1.3 完全一致），不承诺 P3 ≤ 2 s，P3 口径未改。
+- **覆盖面有限**：不含 `.vue`（含 `.vue` 的 root 也整体回退，原因是 SFC 影子 SCIP 的符号字符串绑定每次构建的临时目录）、不含 `.d.ts` / `.json` / 配置 / 样式，不含多文件与增删改名。
+- **模板调用仍为 `out-of-scope`**：`status.capabilities` 与 `deps` note 不因本次改动而变化。
+- 派生缓存位于 `.nexus/cache/fastpath/`（可随时删除，删除后只影响速度）。
+
+### 测试与文档
+
+- 新增 `fixtures/F21-file-fastpath`、`fixtures/F22-vue-script-fastpath` 与 `packages/core/test/fastpath.test.ts`（判定器 44 项）、`fastpath-cache.test.ts`（8 项）、`fastpath-integration.test.ts`（14 项，含 12.2 十项等价、取消、多 root、默认关闭对照）。
+- 新增 `tools/perf/fastpath.mjs` 与 `docs/perf/fastpath-2026-12-10.json`；`docs/24-implementation-status.md` §24.4 第 16 条与 §24.5 登记；新增 `docs/phase-09-file-fastpath-report.md`。
+
 ## 0.1.3 — 2026-12-10（Vue `<script>` 调用图）
 
 ### 新增

@@ -79,6 +79,7 @@ Phase 00–07 已完成；Phase 08（多 Root 资源感知并行）已作为 0.1
 13. **Surface 首次基线**：仓库没有已发布旧版本时，`api-snapshot` 只能建立自洽基线，不构成跨版本兼容结论。
 14. **`doctor --repair` 的保守性**：只修 `.nexus/` 派生数据；损坏的 committed DB 保留供检查，需人工删除后重建。
 15. **第三方分析器复用少于设计表**：未引入 dependency-cruiser、Knip、API Extractor；依赖/调用图、Surface 与重复检测均为自研索引与规则实现（第 3 章「实现注记」）。
+16. **窄快路径（实验性，默认关闭）**：`NEXUS_FILE_FASTPATH=1` 时，单文件 `.ts` / `.tsx` 且"仅函数体内部改动、导出/签名/import/依赖不变"的 `update` 可跳过整 root SCIP，改为重放上一次 committed build 的派生 SCIP document + 只对变更文件跑单文件 SCIP；其余阶段（TS Program、映射、调用/依赖图、Surface、全量快照写入）与全量构建同源。**不含** `.vue`（脚本/模板/样式/自定义块一律回退）、`.d.ts`、`.json`、配置、样式文件，不含新增/删除/重命名与多文件变更；含 `.vue` 的 root 也整体回退。任何条件不满足即自动回退现有 root 级全量重建，日志为 `fastpath-applied` / `fastpath-fallback reason=...` / `fastpath-disabled`。10k 行档实测墙钟约 −17%，P3 ≤ 2 s 仍未达标，**不构成文件级增量**，也不得对外宣称文件级增量已实现；模板调用仍不产调用边。详见 `docs/phase-09-file-fastpath-report.md`。
 
 ## 24.5 可复核入口
 
@@ -87,6 +88,7 @@ Phase 00–07 已完成；Phase 08（多 Root 资源感知并行）已作为 0.1
 | 变更摘要 | `CHANGELOG.md` |
 | 多 Root 并行实施报告 | `docs/phase-08-multi-root-parallel-build-report.md` |
 | Vue `<script>` 调用图夹具与门禁 | `fixtures/F20-vue-script-calls`、`packages/core/test/vue-calls.test.ts` |
+| 窄快路径（实验性）实施报告与夹具 | `docs/phase-09-file-fastpath-report.md`、`fixtures/F21-file-fastpath`、`fixtures/F22-vue-script-fastpath`、`packages/core/test/fastpath*.test.ts`、`tools/perf/fastpath.mjs` |
 | 发布验证（12 项） | `docs/release/0.0.0.md` |
 | 0.1.0 预览版说明 | `docs/release/0.1.0-preview.md` |
 | 架构与契约 | `docs/01`–`docs/23`、`appendix-a-d.md` |
