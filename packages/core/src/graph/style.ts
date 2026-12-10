@@ -303,6 +303,26 @@ function toDependency(input: {
   };
 }
 
+interface ScriptBlock {
+  /** Offset of the script block content inside the `.vue` source. */
+  start: number;
+  text: string;
+}
+
+/** `<script>` / `<script setup>` block contents, for SFC-side style imports. */
+function scriptBlocks(source: string): ScriptBlock[] {
+  const blocks: ScriptBlock[] = [];
+  const pattern = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(source)) !== null) {
+    const inner = match[1] ?? '';
+    const blockStart = match.index ?? 0;
+    const relative = match[0].indexOf(inner);
+    blocks.push({ start: blockStart + (relative < 0 ? 0 : relative), text: inner });
+  }
+  return blocks;
+}
+
 /**
  * S1 file-level style chain (docs/04-architecture.md 4.2). Style files never
  * produce symbols or references; only Dependency rows.
@@ -391,6 +411,61 @@ export function extractStyleDependencies(input: StyleExtractionInput): StyleExtr
           analysisEngine: 'script-side',
         }),
       );
+    }
+  }
+
+  // Vue `<script>` / `<script setup>` side: `import "./x.css"` (4.2). The TS
+  // program never contains `.vue` files, so this is the only place these edges
+  // are visible; without them the reverse style query misses SFC consumers.
+  for (const file of input.vueFiles) {
+    let source: string;
+    try {
+      source = fs.readFileSync(file.absolutePath, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const block of scriptBlocks(source)) {
+      const scriptFile = ts.createSourceFile(
+        `${file.path}?script`,
+        block.text,
+        ts.ScriptTarget.Latest,
+        true,
+        ts.ScriptKind.TS,
+      );
+      for (const statement of scriptFile.statements) {
+        if (!ts.isImportDeclaration(statement)) continue;
+        if (!ts.isStringLiteral(statement.moduleSpecifier)) continue;
+        const specifier = statement.moduleSpecifier.text;
+        const extension = path.extname(specifier).toLowerCase();
+        if (!input.extensions.includes(extension)) continue;
+        const position = lineColOf(
+          source,
+          block.start + statement.moduleSpecifier.getStart(scriptFile),
+        );
+        const resolution = resolveTarget({
+          specifier,
+          fromPath: file.path,
+          aliases: input.aliases,
+          extensions: input.extensions,
+          stylesByPath,
+          projectRoot: input.projectRoot,
+          rootAbs: input.rootAbs,
+        });
+        push(
+          toDependency({
+            sourceFile: file.path,
+            targetFile: resolution.targetFile,
+            resolution: resolution.resolution,
+            reason: resolution.reason,
+            depType: 'style-import',
+            specifier,
+            line: position.line,
+            col: position.col,
+            rootId: input.rootId,
+            analysisEngine: 'script-side',
+          }),
+        );
+      }
     }
   }
 

@@ -106,6 +106,10 @@ const formatter: Formatter = { save: (value: number) => String(value) };
       coveredPositions: new Set(),
     });
 
+    // Name-matched fallback edges are heuristic evidence (docs/08 §8.1.1): the
+    // required/optional distinction of a prop does not prove that the template
+    // identifier actually binds to that prop (v-for / slot aliases can shadow
+    // it), so no fallback edge may be labelled `certain`.
     expect(
       edges.map((edge) => ({
         offset: edge.sourceOffset,
@@ -113,9 +117,9 @@ const formatter: Formatter = { save: (value: number) => String(value) };
         relationClass: edge.relationClass,
       })),
     ).toEqual([
-      { offset: titleRange.start, target: 'sym-title', relationClass: 'certain' },
+      { offset: titleRange.start, target: 'sym-title', relationClass: 'heuristic' },
       { offset: countRange.start, target: 'sym-count', relationClass: 'heuristic' },
-      { offset: expressionRange.start, target: 'sym-formatter', relationClass: 'certain' },
+      { offset: expressionRange.start, target: 'sym-formatter', relationClass: 'heuristic' },
       {
         offset: source.indexOf('save(count)'),
         target: 'sym-save',

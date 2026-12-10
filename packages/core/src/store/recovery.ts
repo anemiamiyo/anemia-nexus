@@ -23,6 +23,7 @@ import {
 import { pendingBuilds } from './db.js';
 import { endIndexing, readIndexingMarker, isProcessAlive } from './state.js';
 import { clearDeadRootLock } from './lock.js';
+import { reconcileHistoryAfterDiscard } from './commit.js';
 
 /**
  * Startup recovery (docs/12-indexing.md 12.3.3). **The database is
@@ -431,6 +432,14 @@ export function recoverRoot(
       if (repair) {
         db.exec('BEGIN IMMEDIATE');
         try {
+          // ANX-C01: history rows are not build-scoped and were written by the
+          // pending transaction; restore them to the committed symbol set in
+          // the same transaction that discards the build rows.
+          reconcileHistoryAfterDiscard(
+            db,
+            pending.map((row) => row.fingerprint),
+            committed.buildId,
+          );
           for (const row of pending) {
             for (const table of [
               '"references"',

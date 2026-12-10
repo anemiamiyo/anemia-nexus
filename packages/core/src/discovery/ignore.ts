@@ -3,14 +3,32 @@ import path from 'node:path';
 import type { IgnoreConfig } from '../config/schema.js';
 import { toPosix } from '../util/paths.js';
 
+/**
+ * Translate one glob into an anchored RegExp.
+ *
+ * `**` semantics (gitignore/minimatch style, ANX-A06):
+ * - `**\/` matches zero or more leading directories (`(?:.*\/)?`);
+ * - `**` elsewhere matches any characters, including `/`;
+ * - `*` matches within one path segment; `?` matches one non-`/` char.
+ *
+ * The single implementation is shared by the ignore matcher, root discovery
+ * and file-change glob matching so build/update/watch cannot diverge
+ * (docs/12-indexing.md 12.5).
+ */
 export function globToRegExp(pattern: string): RegExp {
   let source = '^';
   for (let index = 0; index < pattern.length; index += 1) {
     const char = pattern[index] as string;
     if (char === '*') {
       if (pattern[index + 1] === '*') {
-        source += '.*';
         index += 1;
+        if (pattern[index + 1] === '/') {
+          // `**/` -> zero or more directory levels.
+          source += '(?:.*/)?';
+          index += 1;
+        } else {
+          source += '.*';
+        }
       } else {
         source += '[^/]*';
       }

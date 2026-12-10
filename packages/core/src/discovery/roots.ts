@@ -9,7 +9,7 @@ import {
 import { nexusError } from '../errors.js';
 import { sha256Hex } from '../util/hash.js';
 import { toPosix } from '../util/paths.js';
-import { IgnoreMatcher } from './ignore.js';
+import { globToRegExp as globPatternToRegExp, IgnoreMatcher } from './ignore.js';
 import { readTsconfig, type TsconfigResult } from './tsconfig.js';
 
 const MAX_WALK_DEPTH = 12;
@@ -164,27 +164,8 @@ export function readWorkspaceDeclarations(projectRoot: string): WorkspaceDeclara
 }
 
 function globToRegExp(pattern: string): RegExp {
-  let source = '^';
-  const normalized = pattern.replaceAll('\\', '/').replace(/\/+$/, '');
-  for (let index = 0; index < normalized.length; index += 1) {
-    const char = normalized[index] as string;
-    if (char === '*') {
-      if (normalized[index + 1] === '*') {
-        source += '.*';
-        index += 1;
-      } else {
-        source += '[^/]*';
-      }
-    } else if (char === '?') {
-      source += '[^/]';
-    } else if ('\\^$.+|()[]{}'.includes(char)) {
-      source += `\\${char}`;
-    } else {
-      source += char;
-    }
-  }
-  source += '$';
-  return new RegExp(source);
+  // Shared implementation (ANX-A06); workspace patterns are POSIX + no trailing slash.
+  return globPatternToRegExp(pattern.replaceAll('\\', '/').replace(/\/+$/, ''));
 }
 
 function normalizeRootId(packageName: string | null, relativePath: string): string {

@@ -7,9 +7,10 @@ import { databasePath } from '../store/manifest.js';
 import { openDatabase } from '../store/db.js';
 import { SCHEMA_VERSION } from '../store/schema.js';
 import { ANALYZER_VERSION } from './analyzer.js';
-import { sha256Hex } from '../util/hash.js';
+import { sha256Hex, contentHash } from '../util/hash.js';
 import { stableStringify } from '../util/stable-json.js';
 import { readTsconfig } from '../discovery/tsconfig.js';
+import { globToRegExp } from '../discovery/ignore.js';
 import type { ScannedFile } from '../discovery/scan.js';
 
 /**
@@ -116,6 +117,16 @@ export interface RootChangeInput {
   currentTsconfigHash: string;
   currentIgnoreHash: string;
   currentRootSetHash: string;
+  /**
+   * Content hash of the root package.json + workspace lockfile (ANX-A01).
+   * Missing on legacy callers; when present, a change forces a full rebuild.
+   */
+  currentPackageHash?: string;
+  /**
+   * Fingerprint ignore hash (effective rules + built-in baseline, ANX-A12).
+   * Present only from the build layer; a change forces a full rebuild.
+   */
+  currentIgnoreFingerprintHash?: string;
   currentAnalyzerVersion?: unknown;
   currentSchemaVersion?: number;
   /** `--rebuild-affected` */
@@ -176,27 +187,36 @@ export function readCommittedFiles(
   }
 }
 
-function globToRegExp(glob: string): RegExp {
-  let pattern = '';
-  for (let index = 0; index < glob.length; index += 1) {
-    const char = glob[index] as string;
-    if (char === '*') {
-      if (glob[index + 1] === '*') {
-        pattern += '.*';
-        index += 1;
-        if (glob[index + 1] === '/') index += 1;
-      } else {
-        pattern += '[^/]*';
-      }
-      continue;
+const LOCKFILE_NAMES = ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock'] as const;
+
+/**
+ * Deterministic content hash of the files that define external dependency
+ * resolution for one root: its package.json, the workspace package.json (when
+ * different) and the workspace lockfiles (docs/12-indexing.md 12.1, ANX-A01).
+ */
+export function computePackageHash(projectRoot: string, rootAbsolutePath: string): string {
+  const entries: Array<[string, string]> = [];
+  const add = (absolutePath: string, label: string): void => {
+    try {
+      if (!fs.existsSync(absolutePath)) return;
+      const stat = fs.statSync(absolutePath);
+      if (!stat.isFile()) return;
+      entries.push([label, contentHash(fs.readFileSync(absolutePath, 'utf8'))]);
+    } catch {
+      // Unreadable manifest is treated as absent; the next build re-reads it.
     }
-    if (char === '?') {
-      pattern += '[^/]';
-      continue;
-    }
-    pattern += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  };
+  const resolvedProject = path.resolve(projectRoot);
+  const resolvedRoot = path.resolve(rootAbsolutePath);
+  add(path.join(resolvedRoot, 'package.json'), 'root/package.json');
+  if (resolvedRoot !== resolvedProject) {
+    add(path.join(resolvedProject, 'package.json'), 'project/package.json');
   }
-  return new RegExp(`^${pattern}$`);
+  for (const lockfile of LOCKFILE_NAMES) {
+    add(path.join(resolvedProject, lockfile), lockfile);
+  }
+  entries.sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0));
+  return sha256Hex(stableStringify(entries));
 }
 
 export function matchFileGlob(relativePath: string, glob: string): boolean {
@@ -413,6 +433,38 @@ export function classifyRootChanges(
     mode = 'full';
     reasons.push('no-previous-index');
   } else {
+    if (previousFiles === null) {
+      // ANX-A07: the manifest exists but the committed file table is not
+      // readable (DB missing/corrupt/schema mismatch). Never treat that as
+      // "no changes"; rebuild so the index is recreated from source.
+      mode = 'full';
+      reasons.push('committed-files-unavailable');
+    }
+    // ANX-A01: package.json / lockfile content defines external symbol
+    // resolution, dependency graph and cross-package edges (docs/12 §12.1).
+    if (input.currentPackageHash !== undefined) {
+      if (previous.packageHash === undefined || previous.packageHash === '') {
+        mode = 'full';
+        reasons.push('package-hash-missing');
+      } else if (previous.packageHash !== input.currentPackageHash) {
+        mode = 'full';
+        reasons.push('package-json');
+      }
+    }
+    // ANX-A12: the fingerprint ignore hash covers the built-in baseline too, so
+    // a tool upgrade that changes ignore rules must rebuild the root.
+    if (input.currentIgnoreFingerprintHash !== undefined) {
+      if (
+        previous.fingerprintIgnoreHash === undefined ||
+        previous.fingerprintIgnoreHash === ''
+      ) {
+        mode = 'full';
+        reasons.push('ignore-fingerprint-missing');
+      } else if (previous.fingerprintIgnoreHash !== input.currentIgnoreFingerprintHash) {
+        mode = 'full';
+        reasons.push('ignore-fingerprint');
+      }
+    }
     if (previous.schemaVersion !== (input.currentSchemaVersion ?? SCHEMA_VERSION)) {
       mode = 'full';
       reasons.push('schema-changed');

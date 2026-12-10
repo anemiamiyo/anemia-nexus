@@ -104,6 +104,12 @@ export function resolveRootConfig(
   const effective = {
     configVersion: config.configVersion,
     rootId,
+    // Workspace selection and experimental switches are part of the effective
+    // configuration: docs/05 §5.8.1 requires the experimental toggle to change
+    // `configHash`, and root-set changes must be visible to invalidation
+    // (docs/12 §12.1). ANX-A11.
+    workspaces: config.workspaces,
+    experimental: config.experimental,
     ignore,
     budgets,
     resources,

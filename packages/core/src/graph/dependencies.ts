@@ -127,13 +127,18 @@ function rawSpecifiers(sourceFile: ts.SourceFile): RawSpecifier[] {
 /**
  * `.vue` specifiers are invisible to `ts.resolveModuleName` (TypeScript has no
  * `.vue` extension). Resolve them against the scan set directly — relative
- * specifiers plus configured `paths` aliases — so an SFC import is a real
- * certain edge instead of `not-found`.
+ * specifiers, `baseUrl` and configured `paths` aliases — so an SFC import is a
+ * real certain edge instead of `not-found`. `paths` without `baseUrl` are
+ * resolved relative to the owning tsconfig directory (`rootDirectory`,
+ * TypeScript 5.x semantics); callers that cannot supply it fall back to the
+ * project root.
  */
 export function resolveVueSpecifier(input: {
   specifier: string;
   sourceFileName: string;
   projectRoot: string;
+  /** Absolute directory that contains the owning tsconfig (paths base fallback). */
+  rootDirectory?: string;
   compilerOptions: ts.CompilerOptions;
   scannedPaths: ReadonlySet<string>;
 }): string | null {
@@ -145,12 +150,13 @@ export function resolveVueSpecifier(input: {
   } else if (specifier.startsWith('/')) {
     candidates.push(path.resolve(specifier));
   } else {
-    const baseUrl = input.compilerOptions.baseUrl ?? input.projectRoot;
+    const baseUrl = input.compilerOptions.baseUrl;
+    const pathsBase = baseUrl ?? input.rootDirectory ?? input.projectRoot;
     for (const [pattern, targets] of Object.entries(input.compilerOptions.paths ?? {})) {
       const star = pattern.indexOf('*');
       if (star === -1) {
         if (pattern !== specifier) continue;
-        for (const target of targets) candidates.push(path.resolve(baseUrl, target));
+        for (const target of targets) candidates.push(path.resolve(pathsBase, target));
         continue;
       }
       const prefix = pattern.slice(0, star);
@@ -159,8 +165,13 @@ export function resolveVueSpecifier(input: {
       if (specifier.length < prefix.length + suffix.length) continue;
       const middle = specifier.slice(prefix.length, specifier.length - suffix.length);
       for (const target of targets) {
-        candidates.push(path.resolve(baseUrl, target.replace('*', middle)));
+        candidates.push(path.resolve(pathsBase, target.replace('*', middle)));
       }
+    }
+    if (baseUrl !== undefined) {
+      // TypeScript tries `paths` before `baseUrl` for non-relative specifiers;
+      // append the direct `baseUrl` candidate last to keep the same precedence.
+      candidates.push(path.resolve(baseUrl, specifier));
     }
   }
   for (const candidate of candidates) {
@@ -168,6 +179,12 @@ export function resolveVueSpecifier(input: {
     if (input.scannedPaths.has(relative)) return candidate;
   }
   return null;
+}
+
+/** True for specifiers that address an SFC; their resolution failure is recorded. */
+function isVueSpecifier(specifier: string): boolean {
+  const base = (specifier.split('?')[0] ?? '').trim().toLowerCase();
+  return base.endsWith('.vue');
 }
 
 function evidence(missReason: string | null, constraints: string[]): RelationEvidence {
@@ -199,19 +216,30 @@ export function extractDependencies(input: DependencyExtractionInput): Dependenc
     const sourceRelative = relativePosix(input.projectRoot, sourceFile.fileName);
     for (const raw of rawSpecifiers(sourceFile)) {
       if (isStyleSpecifier(raw.specifier, input.styleExtensions)) continue;
-      if (raw.dynamic) dynamicImports += 1;
       const resolved = ts.resolveModuleName(
         raw.specifier,
         sourceFile.fileName,
         input.compilerOptions,
         ts.sys,
       ).resolvedModule;
+      // Third-party packages live in `node_modules` and are outside the project
+      // dependency graph: no edge, no unresolved count, no blind-spot noise
+      // (docs/05 §5.7, docs/20 #30/#31). The one exception is a specifier that
+      // names a *selected workspace package* — a hoisted `node_modules` symlink
+      // can resolve as an external library while still being a real cross-root
+      // edge — so that case continues to the package-boundary resolution below.
+      const split = splitSpecifier(raw.specifier);
+      const workspacePackage =
+        split !== null && input.crossRoot?.hasPackage(split.packageName) === true;
+      if (resolved?.isExternalLibraryImport === true && !workspacePackage) continue;
+      if (raw.dynamic) dynamicImports += 1;
       const vueResolved =
         resolved === undefined
           ? resolveVueSpecifier({
               specifier: raw.specifier,
               sourceFileName: sourceFile.fileName,
               projectRoot: input.projectRoot,
+              rootDirectory: input.rootAbs,
               compilerOptions: input.compilerOptions,
               scannedPaths: input.scannedPaths,
             })
@@ -325,7 +353,13 @@ export function extractDependencies(input: DependencyExtractionInput): Dependenc
         continue;
       }
 
-      if (raw.specifier.startsWith('.') || raw.specifier.startsWith('/')) {
+      if (
+        raw.specifier.startsWith('.') ||
+        raw.specifier.startsWith('/') ||
+        // A `.vue` specifier that could not be resolved must be recorded as
+        // unresolved instead of being silently dropped (docs/08 §8.4).
+        isVueSpecifier(raw.specifier)
+      ) {
         unresolved += 1;
         dependencies.push({
           sourceFile: sourceRelative,
@@ -508,6 +542,7 @@ export function extractVueScriptDependencies(
                 specifier: raw.specifier,
                 sourceFileName: absoluteScript,
                 projectRoot: input.projectRoot,
+                rootDirectory: input.rootAbs,
                 compilerOptions: input.compilerOptions,
                 scannedPaths: input.scannedPaths,
               })
@@ -582,7 +617,10 @@ export function extractVueScriptDependencies(
           });
           continue;
         }
-        if (!isRelative) continue;
+        // An unresolved bare specifier is normally an external package (no edge,
+        // no noise). A `.vue` specifier is different: docs/08 §8.4 requires its
+        // resolution failure to stay visible as a not-found edge.
+        if (!isRelative && !isVueSpecifier(raw.specifier)) continue;
         unresolved += 1;
         dependencies.push({
           sourceFile: file.path,

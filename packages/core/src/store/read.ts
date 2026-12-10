@@ -38,17 +38,32 @@ export function openReadStore(dbPath: string): ReadStore | null {
     return null;
   }
   try {
+    // ANX-C02 (docs/12-indexing.md 12.3.2 step 11, 12.4.3): pin a read snapshot
+    // for the whole lifetime of this ReadStore. Without it every statement is
+    // its own read transaction, so a concurrent build that prunes the current
+    // committed build makes this reader observe zero/partial rows while
+    // `store.build` still claims that build is current. WAL still allows other
+    // processes to write and prune while this read transaction is open; the
+    // reader keeps the snapshot, the writer keeps serialization.
+    db.exec('BEGIN');
     if (readSchemaVersion(db) !== SCHEMA_VERSION) {
+      db.exec('ROLLBACK');
       db.close();
       return null;
     }
     const build = latestCommittedBuild(db);
     if (build === null) {
+      db.exec('ROLLBACK');
       db.close();
       return null;
     }
     return { db, build };
   } catch {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // no active transaction
+    }
     db.close();
     return null;
   }

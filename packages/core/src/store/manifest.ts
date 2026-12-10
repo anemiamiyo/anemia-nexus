@@ -37,6 +37,16 @@ export interface RootManifest {
   configHash: string;
   /** Content hash of the root tsconfig (docs/12-indexing.md 12.1). */
   tsconfigHash?: string;
+  /**
+   * Content hash of the root package.json + workspace lockfile (ANX-A01).
+   * Optional for manifests written by older versions; absence forces a rebuild.
+   */
+  packageHash?: string;
+  /**
+   * Fingerprint ignore hash: effective ignore rules + built-in baseline
+   * (ANX-A12, docs/12 §12.5). Optional for older manifests; absence rebuilds.
+   */
+  fingerprintIgnoreHash?: string;
   /** Cheap tsconfig stat for query-time freshness. */
   tsconfigMtimeMs?: number;
   tsconfigSize?: number;

@@ -36,8 +36,12 @@ function positionKey(line: number, col: number): string {
  * Recovers member-expression / prop edges that the SCIP occurrence stream
  * failed to surface (a missing reference or a reference whose generated span
  * could not be mapped back to the SFC). The pass is deliberately conservative:
- * it only emits an edge when the target declaration is already known, and it
- * never touches a source position that SCIP already covered.
+ * it only emits an edge when the target declaration is already known, it never
+ * touches a source position that SCIP already covered, and every recovered edge
+ * is `heuristic` — it is name/declaration matching without a full template
+ * lexical-scope or type check, so docs/08-relations.md §8.1.1 forbids labelling
+ * it `certain` (see also the prop fallback in `references.ts`, which is
+ * heuristic for the same reason).
  */
 export function collectTemplateFallbackEdges(
   options: TemplateFallbackOptions,
@@ -130,15 +134,17 @@ export function collectTemplateFallbackEdges(
   function resolveBare(range: TemplateRange, name: string, sourceOffset: number): void {
     const prop = options.propMembers.get(name);
     if (prop !== undefined) {
-      const required = options.propRequired.get(name) === true;
-      emit(range, sourceOffset, prop, required ? 'certain' : 'heuristic');
+      // Required vs optional says nothing about whether the template identifier
+      // really binds to the prop (v-for / slot aliases can shadow it), so this
+      // name match is heuristic evidence only (docs/08 §8.1.1).
+      emit(range, sourceOffset, prop, 'heuristic');
       return;
     }
     const declaration = findValueDeclaration(name);
     if (declaration === null) return;
     const symbolId = declarationSymbolId.get(declaration);
     if (symbolId === undefined) return;
-    emit(range, sourceOffset, symbolId, 'certain');
+    emit(range, sourceOffset, symbolId, 'heuristic');
   }
 
   function resolveMember(
@@ -153,8 +159,7 @@ export function collectTemplateFallbackEdges(
     if (baseName === 'props' || baseName === '__props' || baseName === '$props') {
       const prop = options.propMembers.get(property);
       if (prop !== undefined) {
-        const required = options.propRequired.get(property) === true;
-        emit(range, range.start + node.name.getStart(sf), prop, required ? 'certain' : 'heuristic');
+        emit(range, range.start + node.name.getStart(sf), prop, 'heuristic');
       }
       return;
     }

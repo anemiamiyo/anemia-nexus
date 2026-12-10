@@ -138,7 +138,7 @@ export function createSurfaceSnapshot(options: SnapshotOptions): SnapshotResult 
   };
 }
 
-function aggregateSurfaceHash(roots: Record<string, SurfaceRootSnapshot>): string {
+function aggregateSurfaceHash(roots: Record<string, { surfaceHash: string }>): string {
   const canonical = Object.keys(roots)
     .sort()
     .map((rootId) => ({ rootId, surfaceHash: roots[rootId]?.surfaceHash ?? '' }));
@@ -180,6 +180,16 @@ export function writeBaselineSnapshot(
   }
   const previous = existed ? readBaseline(filePath) : { baseline: null, error: null };
   const snapshot = createSurfaceSnapshot(options).snapshot;
+  // A baseline with zero resolved roots must never be written: it turns every
+  // later API diff green/`additive` and silently defeats CI (ANX-E01). This is
+  // the "no build yet" path (e.g. `init` then `api-snapshot`).
+  if (Object.keys(snapshot.roots).length === 0) {
+    throw nexusError('E19', 'refusing to write an empty API baseline', {
+      reason: 'no root has a readable manifest/surface; nothing was indexed',
+      suggestion: 'Run `nex build` first, then `nex api-snapshot --yes`.',
+      evidence: { roots: 0, warnings: snapshot.warnings.slice(0, 5) },
+    });
+  }
   for (const rootId of Object.keys(snapshot.roots).sort()) {
     const root = snapshot.roots[rootId] as SurfaceRootSnapshot;
     if (root.entries.length === 0 && (root.opaque.length > 0 || root.warnings.length > 0)) {
@@ -194,8 +204,23 @@ export function writeBaselineSnapshot(
     }
   }
   const roots: SurfaceBaseline['roots'] = {};
-  for (const rootId of Object.keys(snapshot.roots).sort()) {
-    const root = snapshot.roots[rootId] as SurfaceRootSnapshot;
+  // `--root <id>` updates one root segment; keeping the other segments is
+  // mandatory. Replacing the whole committed baseline with a single root would
+  // silently drop every sibling root's API history (ANX-D04).
+  const previousRoots = previous.baseline?.roots ?? {};
+  const mergedRootIds = [
+    ...new Set([
+      ...Object.keys(snapshot.roots),
+      ...(options.rootId !== undefined && options.rootId !== null ? Object.keys(previousRoots) : []),
+    ]),
+  ].sort();
+  for (const rootId of mergedRootIds) {
+    const root = snapshot.roots[rootId] as SurfaceRootSnapshot | undefined;
+    if (root === undefined) {
+      const previousRoot = previousRoots[rootId];
+      if (previousRoot !== undefined) roots[rootId] = previousRoot;
+      continue;
+    }
     roots[rootId] = {
       rootPath: root.rootPath,
       packageName: root.packageName,
@@ -207,9 +232,10 @@ export function writeBaselineSnapshot(
       deprecated: root.deprecated,
     };
   }
+  const surfaceHash = aggregateSurfaceHash(roots);
   const baseline: SurfaceBaseline = {
     baselineVersion: 1,
-    surfaceHash: snapshot.surfaceHash,
+    surfaceHash,
     roots,
   };
   writeBaseline(filePath, baseline);
@@ -217,7 +243,7 @@ export function writeBaselineSnapshot(
     baseline,
     path: path.relative(projectRoot, filePath).replaceAll('\\', '/'),
     overwritten: existed,
-    surfaceHash: snapshot.surfaceHash,
+    surfaceHash,
   };
 }
 
@@ -337,7 +363,20 @@ export function diffCurrentSurface(options: DiffOptions): DiffResult {
     });
   }
 
-  const diff = diffSnapshots(current.snapshot, baseline);
+  // A root-scoped diff must compare only that root. Otherwise every sibling
+  // root present in the committed baseline but absent from the root-scoped
+  // current snapshot is reported as `breaking: root-removed` (ANX-D01).
+  const comparisonBaseline =
+    options.rootId === undefined || options.rootId === null
+      ? baseline
+      : {
+          ...baseline,
+          roots:
+            baseline.roots[options.rootId] !== undefined
+              ? { [options.rootId]: baseline.roots[options.rootId] as (typeof baseline.roots)[string] }
+              : {},
+        };
+  const diff = diffSnapshots(current.snapshot, comparisonBaseline);
   diff.base = baseLabel;
   diff.warnings = [...current.warnings, ...diff.warnings];
   diff.notes = [

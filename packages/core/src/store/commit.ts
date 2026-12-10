@@ -146,6 +146,56 @@ function parseEvidence(value: unknown): string[] {
 }
 
 /**
+ * Undo the `symbol_id_history` mutations of discarded pending build(s), so that
+ * the active history set matches the surviving committed build again
+ * (docs/12-indexing.md 12.3.3; ANX-C01).
+ *
+ * History rows are not build-scoped: `applyHistory` runs inside the same
+ * transaction as the pending build record, so a process crash (or any failure)
+ * between COMMIT and the committed flip leaves those rows behind even though
+ * every build-scoped row is deleted by recovery. The discarded fingerprint is
+ * the only durable link to those mutations.
+ *
+ * - Re-activate rows retired by a discarded build *only* when the symbol still
+ *   exists in the committed build. Symbols that were legitimately retired by an
+ *   earlier committed build keep their state.
+ * - Delete active rows introduced by a discarded build *only* when the symbol
+ *   does not exist in the committed build, so a fingerprint shared with an
+ *   older committed build cannot erase valid history.
+ */
+export function reconcileHistoryAfterDiscard(
+  db: DatabaseSync,
+  pendingFingerprints: readonly string[],
+  committedBuildId: string | null,
+): void {
+  const fingerprints = [...new Set(pendingFingerprints)].filter((value) => value !== '');
+  if (fingerprints.length === 0) return;
+  if (committedBuildId === null) {
+    // No authoritative build survives: drop only the active rows the discarded
+    // builds introduced; there is no committed symbol set to restore.
+    const dropActive = db.prepare(
+      "delete from symbol_id_history where status = 'active' and valid_from_build = ?",
+    );
+    for (const fingerprint of fingerprints) dropActive.run(fingerprint);
+    return;
+  }
+  const reactivate = db.prepare(
+    `update symbol_id_history set status = 'active', valid_to_build = null
+     where status = 'retired' and valid_to_build = ?
+       and symbol_id in (select symbol_id from symbols where build_id = ?)`,
+  );
+  const dropIntroduced = db.prepare(
+    `delete from symbol_id_history
+     where status = 'active' and valid_from_build = ?
+       and symbol_id not in (select symbol_id from symbols where build_id = ?)`,
+  );
+  for (const fingerprint of fingerprints) {
+    reactivate.run(fingerprint, committedBuildId);
+    dropIntroduced.run(fingerprint, committedBuildId);
+  }
+}
+
+/**
  * Startup recovery (docs/12-indexing.md 12.3.3): a pending build that never
  * flipped to committed has no readers, so its build-scoped rows are discarded.
  * The previous committed build is untouched.
@@ -161,11 +211,19 @@ export function recoverPending(dbPath: string): number {
   try {
     if (readSchemaVersion(db) !== SCHEMA_VERSION) return 0;
     const pending = db
-      .prepare("select build_id as buildId from build_record where status = 'pending'")
+      .prepare(
+        "select build_id as buildId, fingerprint from build_record where status = 'pending'",
+      )
       .all() as Array<Record<string, unknown>>;
     if (pending.length === 0) return 0;
+    const committed = latestCommittedBuild(db);
     db.exec('BEGIN IMMEDIATE');
     try {
+      reconcileHistoryAfterDiscard(
+        db,
+        pending.map((row) => (typeof row.fingerprint === 'string' ? row.fingerprint : '')),
+        committed?.buildId ?? null,
+      );
       for (const row of pending) {
         const buildId = typeof row.buildId === 'string' ? row.buildId : '';
         if (buildId === '') continue;

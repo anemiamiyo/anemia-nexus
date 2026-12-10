@@ -485,6 +485,61 @@ export interface SingleFileScipResult {
 }
 
 /**
+ * Files from the root scan that may contribute ambient/global declarations to
+ * the single-file program (ANX-A02). Declaration files are passed separately
+ * from the tsconfig; this picks up ordinary `.ts`/`.tsx` modules that contain
+ * `declare global`, `declare module` or a top-level `declare` statement, e.g.
+ * `src/env.ts` with `declare global { var NEXUS_MAGIC: number }`.
+ *
+ * Deterministic: candidates are sorted by project path, read-only, bounded by
+ * `maxFiles` and a total byte cap. Files are already ignore-filtered because
+ * they come from the root scan. The caller's guard still refuses the fast path
+ * if this heuristic misses something.
+ */
+export interface AmbientContextFile {
+  path: string;
+  absolutePath: string;
+  language: string;
+}
+
+const AMBIENT_MAX_BYTES = 4 * 1024 * 1024;
+
+function hasAmbientDeclaration(text: string): boolean {
+  return (
+    /declare\s+global\b/.test(text) ||
+    /declare\s+module\b/.test(text) ||
+    /(^|\n)[ \t]*declare\s+/.test(text)
+  );
+}
+
+export function collectAmbientContextFiles(
+  files: readonly AmbientContextFile[],
+  maxFiles = 256,
+): string[] {
+  const candidates = files
+    .filter(
+      (file) =>
+        (file.language === 'ts' || file.language === 'tsx') && !file.path.endsWith('.d.ts'),
+    )
+    .sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
+  const selected: string[] = [];
+  let totalBytes = 0;
+  for (const file of candidates) {
+    if (selected.length >= maxFiles || totalBytes >= AMBIENT_MAX_BYTES) break;
+    let text: string;
+    try {
+      text = fs.readFileSync(file.absolutePath, 'utf8');
+    } catch {
+      continue;
+    }
+    if (!hasAmbientDeclaration(text)) continue;
+    selected.push(path.resolve(file.absolutePath));
+    totalBytes += Buffer.byteLength(text, 'utf8');
+  }
+  return selected;
+}
+
+/**
  * Indexes exactly one file with scip-typescript (same `--cwd`, same package
  * root and same compiler options as the full run). `ProjectIndexer` only
  * indexes the tsconfig `files` list, so the produced document covers the
@@ -497,12 +552,23 @@ export async function runSingleFileScip(input: {
   absoluteFilePath: string;
   compilerOptions: ts.CompilerOptions;
   tmpDir: string;
+  /**
+   * Declaration files from the root tsconfig (ANX-A02). They provide ambient
+   * globals/global augmentations that the changed file may reference without
+   * importing them; leaving them out makes the single-file program resolve
+   * differently from the full program.
+   */
+  declarationFiles?: readonly string[];
 }): Promise<SingleFileScipResult> {
   fs.mkdirSync(input.tmpDir, { recursive: true });
   const tsconfigPath = path.join(input.tmpDir, 'fastpath-tsconfig.json');
+  const files = [
+    path.resolve(input.absoluteFilePath),
+    ...(input.declarationFiles ?? []).map((file) => path.resolve(file)),
+  ];
   const tsconfig = {
     compilerOptions: fastPathCompilerOptions(input.compilerOptions, input.rootAbsolutePath),
-    files: [path.resolve(input.absoluteFilePath)],
+    files: [...new Set(files)],
     include: [],
   };
   fs.writeFileSync(tsconfigPath, `${JSON.stringify(tsconfig, null, 2)}\n`, 'utf8');
@@ -552,11 +618,32 @@ export function projectDefinitionSymbols(document: ScipDocument): string[] {
  * project definition symbols of the file. A mismatch means the single-file
  * program resolved the file differently from the full program, so the fast path
  * must fall back instead of writing a different index.
+ *
+ * ANX-A02 guard tightening:
+ * - an occurrence with the empty symbol means the single-file program could not
+ *   resolve that identifier (ambient global, type-root, etc.) and the full
+ *   program may resolve it to a different target;
+ * - a `local N` / `typeLiteralN` *reference* with no matching definition in the
+ *   fresh document is an unresolved identifier (the full program may resolve
+ *   it to a project or ambient symbol), not a legitimate function-body local.
+ *
+ * Both cases refuse the fast path (reason=scip-document-mismatch upstream)
+ * instead of writing a potentially inequivalent index.
  */
 export function scipDocumentMatches(
   oldDocument: ScipDocument,
   freshDocument: ScipDocument,
 ): boolean {
+  const localDefinitions = new Set<string>();
+  for (const occurrence of freshDocument.occurrences) {
+    if (occurrence.symbol === '') return false;
+    if ((occurrence.symbolRoles & 1) !== 0) localDefinitions.add(occurrence.symbol);
+  }
+  for (const occurrence of freshDocument.occurrences) {
+    if ((occurrence.symbolRoles & 1) !== 0) continue;
+    if (!isLocalScipSymbol(occurrence.symbol)) continue;
+    if (!localDefinitions.has(occurrence.symbol)) return false;
+  }
   const before = projectDefinitionSymbols(oldDocument);
   const after = projectDefinitionSymbols(freshDocument);
   if (before.length !== after.length) return false;

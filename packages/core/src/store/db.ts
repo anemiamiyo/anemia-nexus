@@ -75,13 +75,28 @@ export function ensureSchema(dbPath: string): { db: DatabaseSync; sqliteVersion:
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = openDatabase(dbPath);
   try {
-    db.exec(DDL_CURRENT);
+    // ANX-C03 (docs/05-data-model.md 5.5, docs/24-implementation-status.md
+    // 24.2.3): never touch a database whose schema version is not ours. The
+    // version is checked *before* any DDL so a rejected DB is left byte-for-byte
+    // as it was (no partial migration), and only an empty/new DB gets the DDL.
     const current = readSchemaVersion(db);
     if (current === null) {
-      db.prepare('insert into meta(key, value) values (?, ?)').run(
-        'schema_version',
-        String(SCHEMA_VERSION),
-      );
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.exec(DDL_CURRENT);
+        db.prepare('insert into meta(key, value) values (?, ?)').run(
+          'schema_version',
+          String(SCHEMA_VERSION),
+        );
+        db.exec('COMMIT');
+      } catch (error) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          // no active transaction
+        }
+        throw error;
+      }
     } else if (current !== SCHEMA_VERSION) {
       throw nexusError('E06', 'schema version mismatch', {
         reason: `database schema ${current}, expected ${SCHEMA_VERSION}`,
@@ -89,6 +104,9 @@ export function ensureSchema(dbPath: string): { db: DatabaseSync; sqliteVersion:
         suggestion: 'Delete the root index and rebuild; migrations are not provided.',
         evidence: { current, expected: SCHEMA_VERSION },
       });
+    } else {
+      // Current version: repair missing tables/indexes only (idempotent DDL).
+      db.exec(DDL_CURRENT);
     }
     return { db, sqliteVersion: sqliteVersionOf(db) };
   } catch (error) {

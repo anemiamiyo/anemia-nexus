@@ -40,6 +40,7 @@ import { computeImportAliasRedirect } from './alias.js';
 import { collectVueImportReferences } from '../graph/vue-imports.js';
 import {
   computeBuildFingerprint,
+  computeIgnoreFingerprintHash,
   computeRootSetHash,
   platformId,
   SCHEMA_VERSION,
@@ -87,6 +88,7 @@ import {
   type ResourceSummary,
 } from '../scheduler.js';
 import {
+  computePackageHash,
   computeTsconfigHash,
   planRootChange,
   tsconfigStat,
@@ -94,6 +96,7 @@ import {
 } from './invalidation.js';
 import { headCommit } from '../audit/git.js';
 import {
+  collectAmbientContextFiles,
   evaluateFastPath,
   previousSymbolIdsFor,
   runSingleFileScip,
@@ -884,6 +887,16 @@ async function analyzeRoot(
           absoluteFilePath: fastPathEvaluation.absolutePath,
           compilerOptions: (tsconfig.options ?? {}) as ts.CompilerOptions,
           tmpDir: path.join(options.projectRoot, '.nexus', 'tmp', tmpToken, 'fastpath'),
+          // Ambient/global declarations keep the single-file program's
+          // resolution equal to the full program (ANX-A02): tsconfig `.d.ts`
+          // files plus ordinary `.ts`/`.tsx` modules with global augmentations
+          // (e.g. `declare global` in src/env.ts).
+          declarationFiles: [
+            ...(tsconfig.ok
+              ? tsconfig.fileNames.filter((fileName) => fileName.endsWith('.d.ts'))
+              : []),
+            ...collectAmbientContextFiles(scan.files),
+          ],
         });
         if (options.signal?.aborted) {
           throw nexusError('E20', 'build cancelled', {
@@ -1345,10 +1358,16 @@ async function buildRoot(input: {
       root.absolutePath,
       root.tsconfigRelativePath ?? `${root.rootPath}/tsconfig.json`,
     );
+    // ANX-A01: dependency manifests are fingerprint inputs (docs/12 §12.1).
+    const packageHash = computePackageHash(options.projectRoot, root.absolutePath);
+    // ANX-A12: effective ignore rules + built-in baseline (docs/12 §12.5).
+    const ignoreFingerprintHash = computeIgnoreFingerprintHash(input.effective.ignoreHash);
     const fields: BuildFingerprintFields = {
       filesHash: filesHash(analysis.scan.files),
       configHash: input.effective.configHash,
       tsconfigHash,
+      packageHash,
+      ignoreHash: ignoreFingerprintHash,
       schemaVersion: SCHEMA_VERSION,
       analyzerVersion: ANALYZER_VERSION,
       rootSetHash,
@@ -1425,6 +1444,8 @@ async function buildRoot(input: {
       filesHash: fields.filesHash,
       configHash: input.effective.configHash,
       tsconfigHash,
+      packageHash,
+      fingerprintIgnoreHash: ignoreFingerprintHash,
       tsconfigMtimeMs: tsconfigStat(root.absolutePath).mtimeMs,
       tsconfigSize: tsconfigStat(root.absolutePath).size,
       statHash: statHash(analysis.scan.files),
@@ -1998,7 +2019,9 @@ export async function buildWorkspace(options: BuildOptions): Promise<BuildResult
             root.tsconfigRelativePath ?? `${root.rootPath}/tsconfig.json`,
           ),
           currentIgnoreHash: effective.ignoreHash,
+          currentIgnoreFingerprintHash: computeIgnoreFingerprintHash(effective.ignoreHash),
           currentRootSetHash: rootSetHash,
+          currentPackageHash: computePackageHash(projectRoot, root.absolutePath),
           forceFull: options.forceFull === true,
           forcedGlobs: options.forcedGlobs,
         },

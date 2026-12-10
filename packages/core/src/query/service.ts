@@ -707,6 +707,9 @@ export async function querySearch(
   const fileMatches: FileMatch[] = [];
   const symbolLimit = 200;
   const fileLimit = 100;
+  let symbolHitsTotal = 0;
+  let symbolHitsReturned = 0;
+  let fileHitsTotal = 0;
 
   for (const root of selection.roots) {
     const store = openReadStore(databasePath(options.projectRoot, root.rootId));
@@ -766,27 +769,32 @@ export async function querySearch(
           .filter((entry) => importAliasKeyOf(entry.symbol) === null)
           .map((entry) => entry.symbol.name),
       );
-      const ranked = rankedAll
-        .filter(
-          (entry) =>
-            importAliasKeyOf(entry.symbol) === null || !declaredNames.has(entry.symbol.name),
-        )
-        .slice(0, symbolLimit);
+      const rankedFiltered = rankedAll.filter(
+        (entry) =>
+          importAliasKeyOf(entry.symbol) === null || !declaredNames.has(entry.symbol.name),
+      );
+      // Truncation must stay observable: counts carry the full hit totals and
+      // the envelope sets `truncated` below (docs/07 §2, docs/15.2, ANX-D02/F01).
+      symbolHitsTotal += rankedFiltered.length;
+      const ranked = rankedFiltered.slice(0, symbolLimit);
+      symbolHitsReturned += ranked.length;
       const lookup = loadSurfaceLookup(options.projectRoot, root.rootId, context);
       const items = ranked.map((entry) =>
         toSymbolItem(store, root.rootId, entry.symbol, false, lookup),
       );
       namesByRoot.set(root.rootId, new Set(items.map((item) => `${item.name}\u0000${item.kind}`)));
-      groups.push(
-        rootGroup(root, items, {
-          total: items.length,
-          returned: items.length,
-          certain: items.length,
-          heuristic: 0,
-          dynamicUnresolved: 0,
-          partial: root.staleness === 'fresh' ? 0 : items.length,
-        }),
-      );
+      const group = rootGroup(root, items, {
+        total: rankedFiltered.length,
+        returned: ranked.length,
+        certain: items.length,
+        heuristic: 0,
+        dynamicUnresolved: 0,
+        partial: root.staleness === 'fresh' ? 0 : items.length,
+      });
+      group.counts.total = rankedFiltered.length;
+      group.counts.returned = ranked.length;
+      group.truncated = rankedFiltered.length > ranked.length;
+      groups.push(group);
 
       let rootFileMatches = 0;
       if (query.term !== '' || query.pathFilter !== null) {
@@ -811,6 +819,7 @@ export async function querySearch(
           });
         }
         rootFileMatches = Math.min(matchedFiles.length, fileLimit);
+        fileHitsTotal += matchedFiles.length;
         fileMatches.push(...sortFileMatches(matchedFiles).slice(0, fileLimit));
       }
 
@@ -848,8 +857,18 @@ export async function querySearch(
     mode: modeFor(selection.roots),
     globalAmbiguous,
   });
-  result.counts.files = fileMatches.length;
-  result.counts.symbols = result.counts.total;
+  result.counts.files = fileHitsTotal;
+  result.counts.symbols = symbolHitsTotal;
+  result.counts.total = symbolHitsTotal;
+  result.counts.returned = symbolHitsReturned;
+  if (symbolHitsTotal > symbolHitsReturned || fileHitsTotal > fileMatches.length) {
+    result.truncated = true;
+    notes.push(
+      `search results are capped at ${symbolLimit} symbols / ${fileLimit} files; ` +
+        `matched ${symbolHitsTotal} symbols and ${fileHitsTotal} files. ` +
+        'Narrow the query with --path / --type (cursor pagination for search is not implemented).',
+    );
+  }
   return { envelope: result, notes, files: fileMatches, query };
 }
 

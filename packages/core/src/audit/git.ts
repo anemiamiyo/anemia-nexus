@@ -111,6 +111,10 @@ export function diffNameStatus(projectRoot: string, base: string): GitChange[] {
         projectRoot,
         'diff',
         '--name-status',
+        // `-z` keeps paths literal: without it git quotes non-ASCII paths
+        // (e.g. "\346\214\211\351\222\256.ts"), so a real changed file would be
+        // silently dropped from the audit (ANX-D05).
+        '-z',
         '-M',
         '--no-ext-diff',
         '--no-textconv',
@@ -126,21 +130,27 @@ export function diffNameStatus(projectRoot: string, base: string): GitChange[] {
     });
   }
   const changes: GitChange[] = [];
-  for (const line of raw.split(/\r?\n/)) {
-    if (line.trim() === '') continue;
-    const parts = line.split('\t');
-    const status = parts[0] ?? '';
-    if (status.startsWith('R')) {
-      const oldPath = parts[1];
-      const file = parts[2];
+  // `-z` output: "<status>\0<path>\0" or, for renames/copies,
+  // "<status>\0<oldPath>\0<newPath>\0". Paths are literal (never quoted).
+  const fields = raw.split('\0');
+  let index = 0;
+  while (index < fields.length) {
+    const status = fields[index] ?? '';
+    index += 1;
+    if (status === '') continue;
+    if (status.startsWith('R') || status.startsWith('C')) {
+      const oldPath = fields[index];
+      const file = fields[index + 1];
+      index += 2;
       if (oldPath !== undefined && file !== undefined) {
         changes.push({ status: 'R', file, oldPath });
       }
       continue;
     }
+    const file = fields[index];
+    index += 1;
     const code = status.charAt(0);
     if (code !== 'A' && code !== 'M' && code !== 'D') continue;
-    const file = parts[1];
     if (file === undefined) continue;
     changes.push({ status: code, file, oldPath: code === 'D' ? file : null });
   }
