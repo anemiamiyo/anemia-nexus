@@ -19,7 +19,7 @@ function readPackage(): PackageInfo {
   } catch {
     // fall through to defaults
   }
-  return { name: 'anemia-cli', version: '0.1.0' };
+  return { name: 'anemia-cli', version: 'unknow' };
 }
 
 const packageInfo = readPackage();
