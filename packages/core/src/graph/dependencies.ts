@@ -581,6 +581,34 @@ export function extractVueScriptDependencies(
             });
             continue;
           }
+          // ANX-B09: a relative import that resolves to a real file outside this
+          // root's scanned set must use the same classification as the ts-ast
+          // chain (`outside-root` / `target-not-covered`), not `not-found`, and
+          // it must be eligible for the multi-root blind-spot group.
+          if (isRelative) {
+            const insideRoot = isInside(input.rootAbs, resolvedFile);
+            unresolved += 1;
+            dependencies.push({
+              sourceFile: file.path,
+              targetFile: null,
+              sourceRootId: input.rootId,
+              targetRootId: null,
+              isCrossRoot: false,
+              depType: raw.depType,
+              specifier: raw.specifier,
+              relationClass: 'dynamic-unresolved',
+              confidence: 'unresolved',
+              analysisEngine: 'vue-script',
+              line: position.line,
+              col: position.col,
+              unresolvedReason: insideRoot ? 'target-not-covered' : 'outside-root',
+              evidence: evidence(insideRoot ? 'ignored' : 'out-of-scope', [
+                'vue-script-ast',
+                insideRoot ? 'target-not-scanned' : 'module-resolution-outside-root',
+              ]),
+            });
+            continue;
+          }
         }
         // A bare specifier that names a workspace package is a cross-root edge,
         // not an external library. Without this branch the edge is silently

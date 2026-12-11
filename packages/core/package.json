@@ -1,9 +1,8 @@
 {
   "name": "anemia-core",
-  "version": "0.1.3",
-  "private": true,
+  "version": "1.0.0",
   "type": "module",
-  "description": "Core indexing, storage, and query engine for Anemia Nexus (0.1.3 preview)",
+  "description": "Core indexing, storage, and query engine for Anemia Nexus",
   "license": "Apache-2.0",
   "engines": {
     "node": ">=22.16.0"
@@ -17,7 +16,10 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": [
-    "dist"
+    "dist",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
   ],
   "sideEffects": false,
   "dependencies": {
@@ -32,6 +34,23 @@
   },
   "scripts": {
     "build": "tsup",
-    "typecheck": "tsc --noEmit -p ../../tsconfig.typecheck.json"
-  }
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/anemiamiyo/anemia-nexus.git",
+    "directory": "packages/core"
+  },
+  "homepage": "https://github.com/anemiamiyo/anemia-nexus#readme",
+  "bugs": {
+    "url": "https://github.com/anemiamiyo/anemia-nexus/issues"
+  },
+  "keywords": [
+    "typescript",
+    "vue",
+    "index",
+    "code-analysis",
+    "api-surface",
+    "audit"
+  ]
 }

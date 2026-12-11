@@ -5,8 +5,8 @@
  * committed file table must not be "fresh"), ANX-A11 (configHash covers
  * experimental/workspaces), ANX-A12 (ignoreHash in the build fingerprint).
  *
- * All tests assert the FIXED behaviour; the pre-fix evidence file moved to
- * docs/release-audit/evidence/tests/audit-agentA.test.ts (archived).
+ * All tests assert the FIXED behaviour; the pre-fix evidence was archived
+ * during the 1.0.0 audit and is kept in git history.
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -174,7 +174,9 @@ describe('ANX-A01 package.json / lockfile invalidation + fingerprint', () => {
 
   it('feeds packageHash into computeBuildFingerprint', () => {
     const base = computeBuildFingerprint(fingerprintFields());
-    expect(computeBuildFingerprint({ ...fingerprintFields(), packageHash: 'other' })).not.toBe(base);
+    expect(computeBuildFingerprint({ ...fingerprintFields(), packageHash: 'other' })).not.toBe(
+      base,
+    );
   });
 });
 
@@ -224,9 +226,7 @@ describe('ANX-A02 fast path keeps single-file program resolution equal', () => {
     );
     const updated = await build(directory, 'update');
     expect(updated.result.failedRoots).toEqual([]);
-    const fastPathEvents = updated.events.filter((event) =>
-      event.message.startsWith('fastpath-'),
-    );
+    const fastPathEvents = updated.events.filter((event) => event.message.startsWith('fastpath-'));
     // The fix keeps the single-file program complete enough to apply the fast
     // path (a rejection would also be safe, but the point is that the ambient
     // declaration no longer changes the outcome silently).
@@ -255,7 +255,11 @@ describe('ANX-A02 fast path keeps single-file program resolution equal', () => {
     const directory = tempDir('fix-a02-global-module');
     write(
       path.join(directory, 'package.json'),
-      JSON.stringify({ name: 'audit-fastpath-global-module', version: '0.0.0', private: true }, null, 2),
+      JSON.stringify(
+        { name: 'audit-fastpath-global-module', version: '0.0.0', private: true },
+        null,
+        2,
+      ),
     );
     write(
       path.join(directory, 'tsconfig.json'),
@@ -344,12 +348,14 @@ describe('ANX-A02 fast path keeps single-file program resolution equal', () => {
       })),
     });
     const oldDocument = document(['scip-typescript npm app 0.0.0 `a.ts`/`calc`().']);
-    const freshDocument = document([
-      'scip-typescript npm app 0.0.0 `a.ts`/`calc`().',
-      '',
-    ]);
+    const freshDocument = document(['scip-typescript npm app 0.0.0 `a.ts`/`calc`().', '']);
     expect(scipDocumentMatches(oldDocument, freshDocument)).toBe(false);
-    expect(scipDocumentMatches(oldDocument, document(['scip-typescript npm app 0.0.0 `a.ts`/`calc`().']))).toBe(true);
+    expect(
+      scipDocumentMatches(
+        oldDocument,
+        document(['scip-typescript npm app 0.0.0 `a.ts`/`calc`().']),
+      ),
+    ).toBe(true);
     // Dangling local reference (no definition occurrence) is an unresolved
     // identifier for the full program, not a body-local symbol.
     const danglingLocal = {
@@ -357,15 +363,33 @@ describe('ANX-A02 fast path keeps single-file program resolution equal', () => {
       language: 'typescript',
       symbolCount: 1,
       occurrences: [
-        { range: [1, 0, 1, 5], symbol: 'local 0', symbolRoles: 0, syntaxKind: 0, enclosingRange: [1, 0, 1, 5] },
+        {
+          range: [1, 0, 1, 5],
+          symbol: 'local 0',
+          symbolRoles: 0,
+          syntaxKind: 0,
+          enclosingRange: [1, 0, 1, 5],
+        },
       ],
     };
     expect(scipDocumentMatches(oldDocument, danglingLocal)).toBe(false);
     const definedLocal = {
       ...danglingLocal,
       occurrences: [
-        { range: [1, 0, 1, 5], symbol: 'local 0', symbolRoles: 0, syntaxKind: 0, enclosingRange: [1, 0, 1, 5] },
-        { range: [1, 6, 1, 9], symbol: 'local 0', symbolRoles: 1, syntaxKind: 0, enclosingRange: [1, 0, 1, 5] },
+        {
+          range: [1, 0, 1, 5],
+          symbol: 'local 0',
+          symbolRoles: 0,
+          syntaxKind: 0,
+          enclosingRange: [1, 0, 1, 5],
+        },
+        {
+          range: [1, 6, 1, 9],
+          symbol: 'local 0',
+          symbolRoles: 1,
+          syntaxKind: 0,
+          enclosingRange: [1, 0, 1, 5],
+        },
       ],
     };
     expect(scipDocumentMatches(oldDocument, definedLocal)).toBe(true);

@@ -39,12 +39,18 @@ export interface EffectiveRootConfig {
 function mergeIgnore(
   defaults: IgnoreConfig,
   override: RootOverride['ignore'],
+  overrideInclude: RootOverride['include'],
 ): { ignore: IgnoreConfig; sources: { builtin: string[]; defaults: string[]; root: string[] } } {
   const root = override ?? {};
   const dirs = dedupe([...BUILTIN_IGNORE_DIRS, ...defaults.dirs, ...(root.dirs ?? [])]);
   const files = dedupe([...BUILTIN_IGNORE_FILES, ...defaults.files, ...(root.files ?? [])]);
   const globs = dedupe([...BUILTIN_IGNORE_GLOBS, ...defaults.globs, ...(root.globs ?? [])]);
-  const include = dedupe([...defaults.include, ...(root.include ?? [])]);
+  // docs/05 §5.8.1 documents `roots.<rootId>.include` as a sibling of `ignore`;
+  // `ignore.include` is accepted too. Both are merged into one effective list so
+  // the tsconfig branch and the walk branch see the same include rules
+  // (ANX-A05).
+  const rootIncludes = [...(overrideInclude ?? []), ...(root.include ?? [])];
+  const include = dedupe([...defaults.include, ...rootIncludes]);
   return {
     ignore: {
       dirs,
@@ -57,12 +63,7 @@ function mergeIgnore(
     sources: {
       builtin: [...BUILTIN_IGNORE_DIRS, ...BUILTIN_IGNORE_FILES, ...BUILTIN_IGNORE_GLOBS],
       defaults: [...defaults.dirs, ...defaults.files, ...defaults.globs, ...defaults.include],
-      root: [
-        ...(root.dirs ?? []),
-        ...(root.files ?? []),
-        ...(root.globs ?? []),
-        ...(root.include ?? []),
-      ],
+      root: [...(root.dirs ?? []), ...(root.files ?? []), ...(root.globs ?? []), ...rootIncludes],
     },
   };
 }
@@ -89,7 +90,11 @@ export function resolveRootConfig(
   rootOverride?: RootOverride,
 ): EffectiveRootConfig {
   const override = rootOverride ?? config.roots[rootId];
-  const { ignore, sources } = mergeIgnore(config.defaults.ignore, override?.ignore);
+  const { ignore, sources } = mergeIgnore(
+    config.defaults.ignore,
+    override?.ignore,
+    override?.include,
+  );
   const budgets: BudgetsConfig = { ...config.defaults.budgets, ...(override?.budgets ?? {}) };
   const resources: ResourcesConfig = {
     ...config.defaults.resources,

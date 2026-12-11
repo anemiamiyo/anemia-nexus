@@ -13,6 +13,8 @@ export interface RenderInput {
 export interface RenderOptions {
   color: boolean;
   width: number;
+  /** Fold pretty lines to `width`; set only when the user passed `--width`. */
+  wrap?: boolean;
   explain: boolean;
 }
 
@@ -282,6 +284,14 @@ function initLines(data: Row, s: Style = PLAIN): string[] {
     lines.push(
       `${s.label('candidate')} ${s.bold(str(candidate.rootId))}  ${s.path(str(candidate.rootPath))}  ${s.label('indexable')}=${s.value(field(candidate.indexable))}  ${s.label('typecheck')}=${s.status(str(candidate.typecheck, 'not-run'))}`,
     );
+    // ANX-E19: excluded candidates must say why; previously the lines format
+    // silently dropped `reasons`, leaving users to guess.
+    const reasons = Array.isArray(candidate.reasons)
+      ? candidate.reasons.map((entry) => String(entry)).filter((entry) => entry !== '')
+      : [];
+    if (reasons.length > 0) {
+      lines.push(`  ${s.label('reason')} ${s.dim(reasons[0] as string)}`);
+    }
   }
   for (const message of Array.isArray(data.messages) ? data.messages : []) {
     lines.push(`${s.label('message')} ${s.dim(String(message))}`);
@@ -1286,8 +1296,80 @@ export function renderPretty(input: RenderInput, options: RenderOptions): string
       }
     }
   }
-  void options.width;
-  return lines.join('\n');
+  const text = lines.join('\n');
+  return options.wrap === true ? wrapVisibleLines(text, options.width) : text;
+}
+
+/**
+ * Length of the ANSI SGR sequence starting at `index`, or 0 when there is none.
+ * Scanning avoids a `no-control-regex` lint suppression for the ESC byte.
+ */
+function ansiSequenceLength(text: string, index: number): number {
+  if (text[index] !== '\u001b' || text[index + 1] !== '[') return 0;
+  let cursor = index + 2;
+  while (cursor < text.length) {
+    const code = text.charCodeAt(cursor);
+    if (code === 0x6d) return cursor - index + 1; // 'm'
+    const isDigit = code >= 0x30 && code <= 0x39;
+    if (!isDigit && code !== 0x3b) return 0; // ';'
+    cursor += 1;
+  }
+  return 0;
+}
+
+/**
+ * ANX-E12: `--width` used to be inert. Pretty output is folded to the requested
+ * visible width (ANSI sequences do not count). Wrapping is a hard fold because
+ * the pretty track is a fixed structure, not prose.
+ */
+function visibleLength(text: string): number {
+  let width = 0;
+  for (let index = 0; index < text.length;) {
+    const ansi = ansiSequenceLength(text, index);
+    if (ansi > 0) {
+      index += ansi;
+      continue;
+    }
+    const codePoint = text.codePointAt(index) ?? 0;
+    index += codePoint > 0xffff ? 2 : 1;
+    width += 1;
+  }
+  return width;
+}
+
+function wrapVisibleLine(line: string, width: number): string[] {
+  if (width <= 0 || visibleLength(line) <= width) return [line];
+  const output: string[] = [];
+  let current = '';
+  let visible = 0;
+  for (let index = 0; index < line.length;) {
+    const ansi = ansiSequenceLength(line, index);
+    if (ansi > 0) {
+      current += line.slice(index, index + ansi);
+      index += ansi;
+      continue;
+    }
+    if (visible >= width) {
+      output.push(current);
+      current = '';
+      visible = 0;
+    }
+    const codePoint = line.codePointAt(index) ?? 0;
+    const size = codePoint > 0xffff ? 2 : 1;
+    current += line.slice(index, index + size);
+    index += size;
+    visible += 1;
+  }
+  if (current !== '') output.push(current);
+  return output;
+}
+
+function wrapVisibleLines(text: string, width: number): string {
+  if (!Number.isInteger(width) || width <= 0) return text;
+  return text
+    .split('\n')
+    .flatMap((line) => wrapVisibleLine(line, width))
+    .join('\n');
 }
 
 export function renderOutput(

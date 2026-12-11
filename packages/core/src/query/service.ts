@@ -19,6 +19,7 @@ import { compareSymbolPosition, importAliasKeyOf, selectSymbolMatch } from './sy
 import { databasePath, manifestPath, readManifest } from '../store/manifest.js';
 import { recoverWorkspace, needsRecovery } from '../store/recovery.js';
 import {
+  diagnoseReadStore,
   findSymbolsByName,
   openReadStore,
   readAllSymbols,
@@ -86,6 +87,14 @@ export interface SymbolItem {
   volatile: boolean;
   anonymous: boolean;
   mappingQuality: string;
+  /**
+   * Search hits only: the match kind returned by the fuzzy ranker
+   * (exact/prefix/substring/subsequence/fuzzy/path/file) and its score, so a
+   * low-confidence fallback hit is distinguishable from an exact hit
+   * (ANX-D16, docs/07 §0.1.0).
+   */
+  match?: string;
+  score?: number;
   component?: ComponentRecord;
   history?: Array<{
     validFromBuild: string;
@@ -225,6 +234,71 @@ function aggregateCoverage(roots: readonly RootStatus[]): Coverage {
   return coverage;
 }
 
+/** No-result reason codes required by docs/07 §3 (ANX-D12). */
+export type NoResultReasonCode = 'not-found' | 'not-covered' | 'analysis-failed' | 'stale';
+
+export interface NoResultReason {
+  code: NoResultReasonCode;
+  detail: string;
+  coverage: Coverage;
+}
+
+/**
+ * Classify why a name query returned nothing. `not-found` is only claimed when
+ * every selected root is fully covered and successfully analyzed; ignored /
+ * skipped files give `not-covered`, failed analysis gives `analysis-failed`,
+ * and an index that is not fresh gives `stale` (ANX-D12, docs/07 §3).
+ */
+export function classifyNoResult(roots: readonly RootStatus[]): NoResultReason {
+  const coverage = aggregateCoverage(roots);
+  if (roots.some((root) => root.staleness === 'failed') || coverage.filesFailed > 0) {
+    return {
+      code: 'analysis-failed',
+      detail: `${coverage.filesFailed} file(s) failed analysis; the index cannot confirm the symbol is absent`,
+      coverage,
+    };
+  }
+  if (roots.some((root) => root.staleness !== 'fresh')) {
+    return {
+      code: 'stale',
+      detail: `the index is not fresh (${roots
+        .map((root) => `${root.rootId}=${root.staleness}`)
+        .join(', ')}); the symbol may exist in the changed working tree`,
+      coverage,
+    };
+  }
+  if (coverage.filesIgnored > 0 || coverage.filesSkipped > 0) {
+    return {
+      code: 'not-covered',
+      detail: `${coverage.filesIgnored} ignored and ${coverage.filesSkipped} skipped file(s) are not indexed; absence is not confirmed`,
+      coverage,
+    };
+  }
+  return {
+    code: 'not-found',
+    detail: 'the symbol is absent from a fully covered, successfully analyzed index',
+    coverage,
+  };
+}
+
+/** Structured evidence attached to E05 and empty search results. */
+export function noResultEvidence(roots: readonly RootStatus[]): {
+  reasonCode: NoResultReasonCode;
+  covered: boolean;
+  reason: string;
+  coverage: Coverage;
+  roots: string[];
+} {
+  const classified = classifyNoResult(roots);
+  return {
+    reasonCode: classified.code,
+    covered: classified.code === 'not-found',
+    reason: classified.detail,
+    coverage: classified.coverage,
+    roots: roots.map((root) => root.rootId),
+  };
+}
+
 function loadSurfaceLookup(
   projectRoot: string,
   rootId: string,
@@ -309,14 +383,33 @@ function toSymbolItem(
   return item;
 }
 
-function resolveSymbol(store: ReadStore, identifier: string): SymbolRecord {
+function isIdentityAmbiguous(record: {
+  identityConfidence: string;
+  volatile: boolean;
+  identityEvidence: readonly string[];
+}): boolean {
+  // ANX-A03 (Lead identity model): a low-confidence identity or explicit
+  // identity evidence codes must surface as identityAmbiguous, in addition to
+  // the original volatile/non-high rule.
+  if (record.identityConfidence === 'low') return true;
+  if (record.identityEvidence.includes('identityAmbiguous')) return true;
+  if (record.identityEvidence.includes('identityLowConfidence')) return true;
+  return record.volatile && record.identityConfidence !== 'high';
+}
+
+function resolveSymbol(
+  store: ReadStore,
+  identifier: string,
+  roots: readonly RootStatus[],
+): SymbolRecord {
+  const noResult = noResultEvidence(roots);
   if (identifier.startsWith('s_')) {
     const symbol = readSymbolById(store, identifier);
     if (symbol === null) {
       throw nexusError('E05', 'symbol does not exist', {
-        reason: `symbolId ${identifier} is not present in this index`,
+        reason: `symbolId ${identifier} is not present in this index: ${noResult.reason}`,
         suggestion: 'Run `nex search <name>` or rebuild the index.',
-        evidence: { covered: true },
+        evidence: noResult,
       });
     }
     return symbol;
@@ -324,9 +417,12 @@ function resolveSymbol(store: ReadStore, identifier: string): SymbolRecord {
   const matches = findSymbolsByName(store, identifier);
   if (matches.length === 0) {
     throw nexusError('E05', 'symbol does not exist', {
-      reason: `no symbol named ${identifier} in the covered files`,
-      suggestion: 'Run `nex search <name>` to check spelling, or verify the file is in the index.',
-      evidence: { covered: true },
+      reason: `no symbol named ${identifier}: ${noResult.reason}`,
+      suggestion:
+        noResult.reasonCode === 'not-found'
+          ? 'Run `nex search <name>` to check spelling.'
+          : `Run \`nex search <name>\` and check coverage/ignore settings; this is ${noResult.reasonCode}, not a confirmed absence.`,
+      evidence: noResult,
     });
   }
   const selected = selectSymbolMatch(matches);
@@ -512,15 +608,24 @@ export async function querySymbol(
   const notes: string[] = [];
   let firstSymbol: SymbolRecord | null = null;
   for (const root of roots) {
-    const store = openReadStore(databasePath(options.projectRoot, root.rootId));
+    const dbPath = databasePath(options.projectRoot, root.rootId);
+    const store = openReadStore(dbPath);
     if (store === null) {
+      if (roots.length === 1) {
+        const code = diagnoseReadStore(dbPath) ?? 'E19';
+        throw nexusError(code, 'index is not readable for the selected root', {
+          reason: `index.db cannot serve a committed build for root ${root.rootId}`,
+          suggestion: 'Run `nex build` (or `nex doctor --repair`) and retry.',
+          evidence: { rootId: root.rootId, code },
+        });
+      }
       notes.push(`root ${root.rootId}: no committed index`);
       continue;
     }
     try {
       let symbol: SymbolRecord;
       try {
-        symbol = resolveSymbol(store, identifier);
+        symbol = resolveSymbol(store, identifier, roots);
       } catch (error) {
         if (roots.length === 1) throw error;
         notes.push(
@@ -552,9 +657,9 @@ export async function querySymbol(
   }
   if (firstSymbol === null) {
     throw nexusError('E05', 'symbol does not exist', {
-      reason: `no symbol named ${identifier} in the selected roots`,
+      reason: `no symbol named ${identifier} in the selected roots: ${noResultEvidence(roots).reason}`,
       suggestion: 'Run `nex search <name>` or pass another --root.',
-      evidence: { roots: roots.map((root) => root.rootId) },
+      evidence: noResultEvidence(roots),
     });
   }
   const result = groupedEnvelope({
@@ -568,7 +673,7 @@ export async function querySymbol(
     globalAmbiguous: groups.length > 1,
   });
   result.identityAmbiguous = groups.some((group) =>
-    group.items.some((item) => item.volatile && item.identityConfidence !== 'high'),
+    group.items.some((item) => isIdentityAmbiguous(item)),
   );
   return { envelope: result, symbol: firstSymbol };
 }
@@ -592,15 +697,24 @@ export async function queryReferences(
   const identities = new Map<string, { roots: Set<string> }>();
   let firstSymbol: SymbolRecord | null = null;
   for (const root of roots) {
-    const store = openReadStore(databasePath(options.projectRoot, root.rootId));
+    const dbPath = databasePath(options.projectRoot, root.rootId);
+    const store = openReadStore(dbPath);
     if (store === null) {
+      if (roots.length === 1) {
+        const code = diagnoseReadStore(dbPath) ?? 'E19';
+        throw nexusError(code, 'index is not readable for the selected root', {
+          reason: `index.db cannot serve a committed build for root ${root.rootId}`,
+          suggestion: 'Run `nex build` (or `nex doctor --repair`) and retry.',
+          evidence: { rootId: root.rootId, code },
+        });
+      }
       notes.push(`root ${root.rootId}: no committed index`);
       continue;
     }
     try {
       let symbol: SymbolRecord;
       try {
-        symbol = resolveSymbol(store, identifier);
+        symbol = resolveSymbol(store, identifier, roots);
       } catch (error) {
         if (roots.length === 1) throw error;
         notes.push(
@@ -650,9 +764,9 @@ export async function queryReferences(
   }
   if (firstSymbol === null) {
     throw nexusError('E05', 'symbol does not exist', {
-      reason: `no symbol named ${identifier} in the selected roots`,
+      reason: `no symbol named ${identifier} in the selected roots: ${noResultEvidence(roots).reason}`,
       suggestion: 'Run `nex search <name>` or pass another --root.',
-      evidence: { roots: roots.map((root) => root.rootId) },
+      evidence: noResultEvidence(roots),
     });
   }
   if (identities.size > 1) {
@@ -673,7 +787,7 @@ export async function queryReferences(
     mode: modeFor(selection.roots),
     globalAmbiguous: groups.length > 1,
   });
-  result.identityAmbiguous = firstSymbol.volatile && firstSymbol.identityConfidence !== 'high';
+  result.identityAmbiguous = isIdentityAmbiguous(firstSymbol);
   return { envelope: result, symbol: firstSymbol };
 }
 
@@ -682,6 +796,8 @@ export interface SearchQueryResult {
   notes: string[];
   files: FileMatch[];
   query: SearchQueryInfo;
+  /** Present only when the search found nothing (ANX-D12, docs/07 §3). */
+  reason?: NoResultReason;
 }
 
 function symbolMatchesFilter(
@@ -712,8 +828,17 @@ export async function querySearch(
   let fileHitsTotal = 0;
 
   for (const root of selection.roots) {
-    const store = openReadStore(databasePath(options.projectRoot, root.rootId));
+    const dbPath = databasePath(options.projectRoot, root.rootId);
+    const store = openReadStore(dbPath);
     if (store === null) {
+      if (selection.roots.length === 1) {
+        const code = diagnoseReadStore(dbPath) ?? 'E19';
+        throw nexusError(code, 'index is not readable for the selected root', {
+          reason: `index.db cannot serve a committed build for root ${root.rootId}`,
+          suggestion: 'Run `nex build` (or `nex doctor --repair`) and retry.',
+          evidence: { rootId: root.rootId, code },
+        });
+      }
       notes.push(`root ${root.rootId}: no committed index`);
       continue;
     }
@@ -770,8 +895,7 @@ export async function querySearch(
           .map((entry) => entry.symbol.name),
       );
       const rankedFiltered = rankedAll.filter(
-        (entry) =>
-          importAliasKeyOf(entry.symbol) === null || !declaredNames.has(entry.symbol.name),
+        (entry) => importAliasKeyOf(entry.symbol) === null || !declaredNames.has(entry.symbol.name),
       );
       // Truncation must stay observable: counts carry the full hit totals and
       // the envelope sets `truncated` below (docs/07 §2, docs/15.2, ANX-D02/F01).
@@ -779,9 +903,12 @@ export async function querySearch(
       const ranked = rankedFiltered.slice(0, symbolLimit);
       symbolHitsReturned += ranked.length;
       const lookup = loadSurfaceLookup(options.projectRoot, root.rootId, context);
-      const items = ranked.map((entry) =>
-        toSymbolItem(store, root.rootId, entry.symbol, false, lookup),
-      );
+      const items = ranked.map((entry) => {
+        const item = toSymbolItem(store, root.rootId, entry.symbol, false, lookup);
+        item.match = entry.match;
+        item.score = entry.score;
+        return item;
+      });
       namesByRoot.set(root.rootId, new Set(items.map((item) => `${item.name}\u0000${item.kind}`)));
       const group = rootGroup(root, items, {
         total: rankedFiltered.length,
@@ -842,9 +969,12 @@ export async function querySearch(
     }
   }
   sortFileMatches(fileMatches);
-  if (groups.every((group) => group.items.length === 0) && fileMatches.length === 0) {
+  const emptyResult = groups.every((group) => group.items.length === 0) && fileMatches.length === 0;
+  let reason: NoResultReason | undefined;
+  if (emptyResult) {
+    reason = classifyNoResult(selection.roots);
     notes.push(
-      `no matches for ${JSON.stringify(query.term)} (${query.mode}); check the spelling, widen --path, or run nex update`,
+      `no results: reason=${reason.code} (${reason.detail}); ${reason.code === 'not-found' ? 'absence is confirmed for the covered, successfully analyzed files' : 'this is not a confirmed absence — check ignore/coverage settings or rebuild'}`,
     );
   }
   const result = groupedEnvelope({
@@ -869,7 +999,13 @@ export async function querySearch(
         'Narrow the query with --path / --type (cursor pagination for search is not implemented).',
     );
   }
-  return { envelope: result, notes, files: fileMatches, query };
+  return {
+    envelope: result,
+    notes,
+    files: fileMatches,
+    query,
+    ...(reason === undefined ? {} : { reason }),
+  };
 }
 
 export function manifestFor(projectRoot: string, rootId: string): ReturnType<typeof readManifest> {
@@ -958,6 +1094,12 @@ interface DependencyRootAnalysis {
   certain: number;
   heuristic: number;
   dynamicUnresolved: number;
+  /**
+   * True when the dependency edge set hit the storage read cap and part of the
+   * graph was not scanned; callers must declare `truncated` instead of failing
+   * silently (ANX-D13).
+   */
+  truncated: boolean;
 }
 
 function analyzeDepsForRoot(
@@ -989,11 +1131,13 @@ function analyzeDepsForRoot(
     const manifest = manifestFor(projectRoot, root.rootId).manifest;
     const blindSpots = Array.isArray(manifest?.blindSpots) ? manifest.blindSpots : [];
     const items: DependencyItem[] = [];
+    let truncated = false;
+    const DEPENDENCY_READ_LIMIT = 20000;
 
     if (type === 'call') {
       let symbol: SymbolRecord;
       try {
-        symbol = resolveSymbol(store, target);
+        symbol = resolveSymbol(store, target, [root]);
       } catch (error) {
         if (strictTarget) throw error;
         notes.push(`root ${root.rootId}: target symbol is not present`);
@@ -1007,6 +1151,7 @@ function analyzeDepsForRoot(
           certain: 0,
           heuristic: 0,
           dynamicUnresolved: 0,
+          truncated: false,
         };
       }
       const calls = readCalls(
@@ -1066,6 +1211,7 @@ function analyzeDepsForRoot(
           certain: 0,
           heuristic: 0,
           dynamicUnresolved: 0,
+          truncated: false,
         };
       }
       if (!modules.some((module) => module.name === target)) {
@@ -1087,9 +1233,16 @@ function analyzeDepsForRoot(
           certain: 0,
           heuristic: 0,
           dynamicUnresolved: 0,
+          truncated: false,
         };
       }
-      const all = readDependencies(store, { limit: 20000 });
+      const all = readDependencies(store, { limit: DEPENDENCY_READ_LIMIT });
+      if (all.length >= DEPENDENCY_READ_LIMIT) {
+        truncated = true;
+        notes.push(
+          `dependency scan hit the ${DEPENDENCY_READ_LIMIT}-edge storage cap; module edges may be incomplete (truncated=true)`,
+        );
+      }
       const byEdge = new Map<string, DependencyItem>();
       for (const dependency of all) {
         if (dependency.sourceModule == null || dependency.targetModule == null) continue;
@@ -1145,11 +1298,24 @@ function analyzeDepsForRoot(
       notes.push('module edges aggregate file-level dependencies; counts are edge counts');
     } else {
       const styleOnly = type === 'style';
-      const all = readDependencies(store, { limit: 20000 });
       const candidates = targetPathCandidates(projectRoot, target, cwd);
       const collect = (normalized: string): DependencyItem[] => {
         const matched: DependencyItem[] = [];
-        for (const dependency of all) {
+        // SQL-side prefix filter instead of scanning the whole dependency table
+        // and filtering in memory (ANX-D13). The cap is still explicit.
+        const rows = readDependencies(
+          store,
+          reverse
+            ? { targetPrefix: normalized, limit: DEPENDENCY_READ_LIMIT }
+            : { sourcePrefix: normalized, limit: DEPENDENCY_READ_LIMIT },
+        );
+        if (rows.length >= DEPENDENCY_READ_LIMIT) {
+          truncated = true;
+          notes.push(
+            `dependency scan for ${normalized} hit the ${DEPENDENCY_READ_LIMIT}-edge storage cap; results may be incomplete (truncated=true)`,
+          );
+        }
+        for (const dependency of rows) {
           if (styleOnly && !dependency.depType.startsWith('style-')) continue;
           const sourceMatches =
             dependency.sourceFile === normalized ||
@@ -1227,6 +1393,7 @@ function analyzeDepsForRoot(
       certain,
       heuristic,
       dynamicUnresolved,
+      truncated,
     };
   } finally {
     store.db.close();
@@ -1287,6 +1454,13 @@ export async function queryDependencies(
         partial: root.staleness === 'fresh' ? 0 : analysis.items.length,
       }),
     );
+    if (analysis.truncated) {
+      const group = groups[groups.length - 1];
+      if (group !== undefined) group.truncated = true;
+      notes.push(
+        `root ${root.rootId}: dependency scan was truncated at the storage cap; do not treat this result as a complete edge set`,
+      );
+    }
   }
   const result = groupedEnvelope({
     command: 'deps',
@@ -1297,6 +1471,7 @@ export async function queryDependencies(
     notes: [...new Set(notes)],
     mode: modeFor(selection.roots),
   });
+  if (groups.some((group) => group.truncated)) result.truncated = true;
   return {
     envelope: result,
     type,

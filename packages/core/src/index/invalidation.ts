@@ -9,7 +9,7 @@ import { SCHEMA_VERSION } from '../store/schema.js';
 import { ANALYZER_VERSION } from './analyzer.js';
 import { sha256Hex, contentHash } from '../util/hash.js';
 import { stableStringify } from '../util/stable-json.js';
-import { readTsconfig } from '../discovery/tsconfig.js';
+import { readTsconfig, resolveTsconfigPath } from '../discovery/tsconfig.js';
 import { globToRegExp } from '../discovery/ignore.js';
 import type { ScannedFile } from '../discovery/scan.js';
 
@@ -187,7 +187,12 @@ export function readCommittedFiles(
   }
 }
 
-const LOCKFILE_NAMES = ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock'] as const;
+const LOCKFILE_NAMES = [
+  'package-lock.json',
+  'npm-shrinkwrap.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+] as const;
 
 /**
  * Deterministic content hash of the files that define external dependency
@@ -306,9 +311,14 @@ function scrubRootPaths(value: unknown, rootNorm: string): unknown {
  * (`configFilePath`, `pathsBasePath`, `baseUrl`, ...) are normalized to
  * `<root>` before hashing.
  */
-export function tsconfigStat(rootAbs: string): { mtimeMs: number; size: number } {
+export function tsconfigStat(
+  rootAbs: string,
+  relativePath = 'tsconfig.json',
+): { mtimeMs: number; size: number } {
+  // ANX-A15: hash/stat the tsconfig the caller asked for, not a hardcoded name.
+  const tsconfigPath = resolveTsconfigPath(rootAbs, relativePath);
   try {
-    const stat = fs.statSync(path.join(rootAbs, 'tsconfig.json'));
+    const stat = fs.statSync(tsconfigPath);
     return { mtimeMs: stat.mtimeMs, size: stat.size };
   } catch {
     return { mtimeMs: 0, size: 0 };
@@ -316,10 +326,12 @@ export function tsconfigStat(rootAbs: string): { mtimeMs: number; size: number }
 }
 
 export function computeTsconfigHash(rootAbs: string, relativePath: string): string {
+  // ANX-A15: both the parse and the content read use the requested relative
+  // path; the pre-fix code hardcoded `<root>/tsconfig.json`.
   const tsconfig = readTsconfig(rootAbs, relativePath);
+  const filePath = resolveTsconfigPath(rootAbs, relativePath);
   let content = '';
   try {
-    const filePath = path.join(rootAbs, 'tsconfig.json');
     if (fs.existsSync(filePath))
       content = fs.readFileSync(filePath, 'utf8').replaceAll('\r\n', '\n');
   } catch {
@@ -454,10 +466,7 @@ export function classifyRootChanges(
     // ANX-A12: the fingerprint ignore hash covers the built-in baseline too, so
     // a tool upgrade that changes ignore rules must rebuild the root.
     if (input.currentIgnoreFingerprintHash !== undefined) {
-      if (
-        previous.fingerprintIgnoreHash === undefined ||
-        previous.fingerprintIgnoreHash === ''
-      ) {
+      if (previous.fingerprintIgnoreHash === undefined || previous.fingerprintIgnoreHash === '') {
         mode = 'full';
         reasons.push('ignore-fingerprint-missing');
       } else if (previous.fingerprintIgnoreHash !== input.currentIgnoreFingerprintHash) {
@@ -490,10 +499,14 @@ export function classifyRootChanges(
       mode = 'full';
       reasons.push('ignore');
     }
-    // A root-set change only builds new roots (no manifest) and leaves existing
-    // roots untouched (docs/12-indexing.md 12.1 / docs/17-testing.md 17.2 #15).
-    // `rootSetHash` still participates in the fingerprint, so a removed root is
-    // reported by `doctor` and cleaned by the Phase 07 repair path.
+    // Root-set changes: docs/12 §12.1 invalidates only the affected roots (a
+    // newly added root has no manifest and is built full; a removed root is
+    // dropped by the workspace-level rootSetHash check/`doctor`). Unaffected
+    // roots must stay incremental, so `rootSetHash` is deliberately NOT a
+    // per-root build fingerprint input (`index/fingerprint.ts`, ANX-A13) and is
+    // not compared here. The effective configHash already covers
+    // `workspaces.roots`, so a root *selection* edit still rebuilds as
+    // `config-merge`.
     if (previous.recovered === true) {
       mode = 'full';
       reasons.push('recovered-manifest');

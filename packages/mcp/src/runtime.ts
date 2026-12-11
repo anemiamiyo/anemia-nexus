@@ -135,17 +135,61 @@ export interface ScopeOptions {
   roots: string | null;
 }
 
+/** ANX-F16: bounds for the untrusted scope selectors. */
+const MAX_SCOPE_ROOTS = 64;
+const MAX_ROOT_ID_CHARS = 256;
+
+function validateRootEntries(entries: string[]): string[] {
+  if (entries.length > MAX_SCOPE_ROOTS) {
+    throw nexusError('E00', 'too many roots selected', {
+      reason: `roots contains ${entries.length} entries; the MCP limit is ${MAX_SCOPE_ROOTS}`,
+      suggestion: 'Select fewer roots, or omit roots to query all indexed roots.',
+    });
+  }
+  for (const entry of entries) {
+    if (entry.length > MAX_ROOT_ID_CHARS) {
+      throw nexusError('E00', 'root id is too long', {
+        reason: `a root id exceeds ${MAX_ROOT_ID_CHARS} characters`,
+        suggestion: 'Pass a rootId as listed by `status`.',
+      });
+    }
+  }
+  return entries;
+}
+
+/**
+ * 14.1 / ANX-F13: an explicitly empty selection is not "all roots". It is a
+ * caller error (E00) so a typo cannot silently widen the query scope.
+ */
 function rootsValue(value: unknown): string | null {
   if (value === undefined || value === null) return null;
   if (typeof value === 'string') {
     const trimmed = value.trim();
-    if (trimmed === '' || trimmed === 'all') return trimmed === 'all' ? 'all' : null;
-    return trimmed;
+    if (trimmed === 'all') return 'all';
+    if (trimmed === '') {
+      throw nexusError('E00', 'roots selection is empty', {
+        reason: 'roots was provided but selects no root',
+        suggestion: 'Omit roots to use every indexed root, or pass known root ids.',
+      });
+    }
+    return validateRootEntries(
+      trimmed
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter((entry) => entry !== ''),
+    ).join(',');
   }
   if (Array.isArray(value)) {
-    const entries = value.filter((entry): entry is string => typeof entry === 'string');
-    if (entries.length === 0) return null;
-    return entries.join(',');
+    const entries = value
+      .map((entry) => (typeof entry === 'string' ? entry.trim() : ''))
+      .filter((entry) => entry !== '');
+    if (entries.length === 0) {
+      throw nexusError('E00', 'roots selection is empty', {
+        reason: 'roots was provided as an empty array',
+        suggestion: 'Omit roots to use every indexed root, or pass known root ids.',
+      });
+    }
+    return validateRootEntries(entries).join(',');
   }
   return null;
 }
@@ -189,6 +233,56 @@ export async function resolveScope(
   return { rootId: null, roots: 'all' };
 }
 
+/**
+ * ANX-F13: parse a resolved scope into concrete root ids. `null` means "all
+ * indexed roots" (the documented default); an explicit empty selection has
+ * already been rejected by rootsValue before this helper runs.
+ */
+export function selectedRootIds(scope: ScopeOptions): string[] | null {
+  if (scope.rootId !== null) return [scope.rootId];
+  if (scope.roots === null || scope.roots === 'all') return null;
+  return scope.roots
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== '');
+}
+
+/** Split a selection into known/unknown root ids (5.9 routing candidates). */
+export function validateScopeRoots(
+  status: StatusReport,
+  scope: ScopeOptions,
+): { selected: string[] | null; unknown: string[] } {
+  const known = new Set(status.roots.map((root) => root.rootId));
+  const selected = selectedRootIds(scope);
+  if (selected === null) return { selected: null, unknown: [] };
+  return { selected, unknown: selected.filter((rootId) => !known.has(rootId)) };
+}
+
+/** 14.1: coverage contract fields with explicit numerators/denominators. */
+function coverageWithRates(coverage: StatusReport['coverage']): Record<string, unknown> {
+  const filesConsidered =
+    coverage.filesCovered + coverage.filesSkipped + coverage.filesIgnored + coverage.filesFailed;
+  const resolvedDenominator = coverage.resolved + coverage.unresolved;
+  return {
+    ...coverage,
+    fileCoverage: {
+      covered: coverage.filesCovered,
+      considered: filesConsidered,
+      ratio: filesConsidered === 0 ? null : coverage.filesCovered / filesConsidered,
+    },
+    semanticCoverage: {
+      resolved: coverage.resolved,
+      unresolved: coverage.unresolved,
+      unmapped: coverage.unmapped,
+    },
+    unresolvedRate: {
+      unresolved: coverage.unresolved,
+      denominator: resolvedDenominator,
+      ratio: resolvedDenominator === 0 ? null : coverage.unresolved / resolvedDenominator,
+    },
+  };
+}
+
 export function runtimeStatusView(
   runtime: RuntimeState,
   status: StatusReport,
@@ -204,6 +298,38 @@ export function runtimeStatusView(
     };
   const onboarding = status.onboarding;
   const bootstrapIndexing = runtime.bootstrap.state === 'indexing';
+  const readOnly = runtime.options.readOnly === true;
+  const watchEnabled = runtime.options.watch === true && !readOnly;
+  const watch = { enabled: watchEnabled, error: runtime.watchError };
+  // ANX-F12: a watcher failure must be explicit (18.2), never a silent
+  // degradation that leaves consumers believing the index self-refreshes.
+  if (watchEnabled && runtime.watchError !== null) {
+    degraded.push(`watch-unavailable:${runtime.watchError}`);
+  }
+  const warnings = [...status.warnings];
+  if (watchEnabled && runtime.watchError !== null) {
+    warnings.push({
+      code: 'WATCH-UNAVAILABLE',
+      message: `watch mode is enabled but the filesystem watcher failed: ${runtime.watchError}`,
+      severity: 'warning',
+    });
+  }
+  if (readOnly) {
+    // ANX-F06: the MCP package cannot change how anemia-core opens SQLite.
+    // Read-only mode stops refresh/bootstrap/watch and never mutates index.db,
+    // but SQLite read-only connections on a WAL database may create/touch
+    // index.db-shm / index.db-wal. Declare that in the status response instead
+    // of over-claiming "writes nothing".
+    warnings.push({
+      code: 'READONLY-WAL',
+      message:
+        'read-only mode never writes the index, but SQLite may create or touch index.db-shm/index.db-wal side files (WAL limitation)',
+      severity: 'warning',
+    });
+  }
+  const mode = status.roots.some((root) => root.degraded.includes('syntax-only'))
+    ? 'syntax-only'
+    : 'normal';
   return {
     state: status.state,
     staleness:
@@ -213,6 +339,7 @@ export function runtimeStatusView(
       : null,
     rootId: active,
     activeRoot: status.activeRoot,
+    mode,
     roots: status.roots.map((root) => ({
       rootId: root.rootId,
       rootPath: root.rootPath,
@@ -233,7 +360,7 @@ export function runtimeStatusView(
       lastIntegrityCheck: root.lastIntegrityCheck,
       coverage: root.coverage,
     })),
-    coverage: status.coverage,
+    coverage: coverageWithRates(status.coverage),
     capabilities: {
       ...status.capabilities,
       relationClasses: ['certain', 'heuristic', 'dynamic-unresolved'],
@@ -242,12 +369,20 @@ export function runtimeStatusView(
     self: serverSelf(runtime, packageInfo),
     lastIntegrityCheck: integrity,
     degraded,
+    watch,
+    readOnly: readOnly
+      ? {
+          enabled: true,
+          indexMutation: false,
+          sqliteSideFiles: 'index.db-shm/index.db-wal may be created or touched by SQLite',
+        }
+      : null,
     config: status.config,
     guidance:
       status.state === 'ready' || onboarding === null ? status.guidance : onboarding.nextCommands,
     onboarding,
     bootstrap: runtime.bootstrap,
-    warnings: status.warnings,
+    warnings,
     projectRoot: status.projectRoot,
   };
 }

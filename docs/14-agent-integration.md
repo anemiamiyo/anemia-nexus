@@ -216,3 +216,28 @@ nex print skill   # 核对打印内容与仓库文件一致
 
 约束不变：模糊匹配只用于找候选，不能替代 `references` / `impact` 的确定性证据；`lines` 通道仍无 ANSI；8 个工具数量不变，不新增文件搜索工具。
 
+
+---
+
+## 1.0.0 安全与输出契约补充（2026-12-11）
+
+### 14.4.1 文本通道消毒（ANX-F02）
+
+MCP `content[].text` 是不可信内容的唯一出口，必须统一消毒后再渲染：
+
+1. 移除 ANSI/ESC 控制序列（CSI、OSC 及其它 `ESC` 引导序列）与 C0/C1 控制字符；`\r\n`/`\r` 归一化为 `\n`。
+2. 单行字段（`rootId`、`reason`、`message`、`suggestion`、错误四行层、`degraded`、`notes`）把换行转义为字面量 `\n`，不允许伪造 `counts`/`staleness` 等证据行。
+3. `context` 的源码 excerpt 逐行消毒并统一加 `    | ` 前缀；`JSON.stringify` 的 JSON 轨天然转义，但仍走同一消毒器。
+4. `status` 的 `root`/`roots` 先对照 `status.roots` 校验：未知 root 返回 `warnings[{code:'E16'}]` 与 guidance，绝不写成 `activeRoot`；`root` 与 `roots` 同传返回 E00 warning。
+5. 回归断言：所有工具、所有格式的 `content` 中 `/\x1b\[/` 为空，且外部传入的换行不能增加 envelope 行数。
+
+### 14.4.2 输出契约（ANX-F08–F14、F16）
+
+- `format` 的 wire schema 为 `enum: ["lines", "json"]`；运行时未知值回落 `lines` 并带 `formatFallback`/`formatReason`，不抛协议异常。
+- `lines` 首行为 `mode <normal|syntax-only|scoped> degraded=[...]`；`notReady` 同样补齐 `counts`/`coverage`/`truncated`/`nextCursor`/`buildFingerprint`/`identityAmbiguous`/`degraded`/`mode`。
+- `status.coverage` 新增 `fileCoverage{covered,considered,ratio}`、`unresolvedRate{unresolved,denominator,ratio}`、`semanticCoverage`；分子分母显式，无分母时比率为 `null`。
+- `status.watch = { enabled, error }`；watcher 失败进入 `degraded: watch-unavailable:<msg>` 与 `warnings[WATCH-UNAVAILABLE]`。
+- `refresh` 支持 `roots`；`roots: []` 或空串返回 E00，不再默认为全部 root。
+- 入参统一长度上限（`term`/`identifier`/`target`/`path` 4096、`task` 8192、`cursor` 16384、`root` 256、`roots` ≤ 64 项）；compact text 超过 256 KiB 时按行截断并附 `contentBudget`/`contentTruncated`，`structuredContent` 保持完整。
+- `--read-only` 仍会由 SQLite 创建/触碰 `-shm`/`-wal`（`node:sqlite` 打开 WAL 库的固有行为）；服务启动时通过 `status.readOnly.sqliteSideFiles` 与 `warnings[READONLY-WAL]` 显式披露，不声称"零写"。
+- 输入 EOF（`--watch` 下 stdin 关闭）即关闭 watcher 并退出，避免遗留进程。

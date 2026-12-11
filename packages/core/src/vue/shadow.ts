@@ -29,6 +29,24 @@ export interface WriteShadowOptions {
   compilerOptions: ts.CompilerOptions;
 }
 
+/**
+ * ANX-B12: SCIP symbol strings minted from the shadow tree embed the per-build
+ * temporary directory (`.nexus/tmp/vue/<rootId>-<date>-<random>/...`), which
+ * makes `symbol_map.engine_ref` (and the persisted evidence descriptor) differ
+ * between two identical builds. The shadow SCIP document itself must stay
+ * per-build (docs/24-implementation-status.md §24.4), but what we persist in the authoritative DB
+ * must be token-free. Replace the token segment with a stable placeholder;
+ * every other component of the symbol is already deterministic.
+ */
+export function normalizeShadowEngineRef(value: string): string {
+  // SCIP escapes a segment containing `.` with backticks (`` `.nexus`/tmp/... ``),
+  // so the separator pattern accepts optional backticks around `.nexus` too.
+  return value.replace(
+    /(^|[\s\\/])`?\.nexus`?[\\/]tmp[\\/]vue[\\/][^\\/\s`]+(?=[\\/])/g,
+    '$1.nexus/tmp/vue/_shadow',
+  );
+}
+
 const INHERITED_OPTIONS = [
   'target',
   'module',
@@ -200,6 +218,23 @@ export function writeShadowProject(options: WriteShadowOptions): ShadowProject {
         fs.rmSync(shadowRoot, { recursive: true, force: true });
       } catch {
         // tmp is disposable; doctor reports leftovers
+      }
+      // Remove the now-empty `.nexus/tmp/vue` parent so a completed build leaves
+      // no shadow directory behind (docs/04 §4.1.1 / B07 acceptance: `.nexus/tmp`
+      // must be empty after a successful build). `rmdirSync` only succeeds when
+      // empty, so a concurrent build's token directory is never touched.
+      try {
+        fs.rmdirSync(path.dirname(shadowRoot));
+      } catch {
+        // non-empty or already gone: leave it for the stale-token prune
+      }
+      const tmpRoot = path.dirname(path.dirname(shadowRoot));
+      if (path.basename(tmpRoot) === 'tmp') {
+        try {
+          fs.rmdirSync(tmpRoot);
+        } catch {
+          // other roots/builds still own entries: never delete them
+        }
       }
     },
   };

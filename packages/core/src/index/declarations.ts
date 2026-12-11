@@ -386,6 +386,7 @@ export function collectDeclarationNodesFromSourceFile(
       continue;
     }
     if (ts.isEnumDeclaration(node)) {
+      const enumChain = container === '' ? node.name.text : `${container}.${node.name.text}`;
       addDeclaration(
         context,
         node,
@@ -397,6 +398,26 @@ export function collectDeclarationNodesFromSourceFile(
         false,
         containerExported,
       );
+      // ANX-A08: SCIP emits a definition occurrence for every enum member, so
+      // every `Color.Red` reference was classified `dynamic-unresolved`
+      // because no declaration existed for the member. Members are modelled as
+      // non-exported member declarations of the enum (they never enter the
+      // Surface); their references then resolve to a `certain` project symbol.
+      for (const member of node.members) {
+        const nameNode = member.name;
+        const memberName = nameNode.getText(context.sf);
+        addDeclaration(
+          context,
+          member,
+          nameNode,
+          memberName,
+          'var',
+          enumChain,
+          `${containerLocator}/${node.name.text}`,
+          false,
+          false,
+        );
+      }
       continue;
     }
     if (ts.isModuleDeclaration(node)) {

@@ -62,6 +62,12 @@ function compile(patterns: readonly string[]): CompiledPattern[] {
  * Unified ignore rules for build/update/watch (docs/12-indexing.md 12.5).
  * `include` explicitly re-includes a path even if it matches the baseline.
  * No recursion: callers drive the directory walk.
+ *
+ * **Path base contract (ANX-A05):** every argument is a POSIX path relative to
+ * the root being scanned (the documented docs/05 5.8.1 base for
+ * `roots.<rootId>.ignore` / `include`). `discovery/scan.ts` normalizes both the
+ * tsconfig file-list branch and the directory-walk branch to this base so the
+ * same rule cannot mean two different things for TS vs Vue/style files.
  */
 export class IgnoreMatcher {
   private readonly dirs: CompiledPattern[];

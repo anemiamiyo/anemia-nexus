@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -42,8 +43,12 @@ import { Command, CommanderError, Option } from 'commander';
 import {
   autoColor,
   BOOLEAN_FLAGS,
+  CURSOR_COMMANDS,
   createContext,
   findProjectRoot,
+  NO_TRUNCATE_COMMANDS,
+  parseStrictInteger,
+  parseStrictNumber,
   type CliContext,
   type OutputFormat,
 } from './context.js';
@@ -65,6 +70,8 @@ interface ActionOutcome {
   data: Record<string, unknown>;
   exitCode: number;
   skipRender?: boolean;
+  /** Raw text for modes that bypass the renderer (schemas, Vue map). */
+  rawOutput?: string;
   format?: OutputFormat;
 }
 
@@ -73,6 +80,34 @@ type ActionHandler = (context: CliContext, command: Command) => Promise<ActionOu
 function fallbackFormat(): OutputFormat {
   return process.stdout.isTTY === true ? 'pretty' : 'lines';
 }
+
+/**
+ * ANX-E03: usage/startup errors are reported before a CliContext exists, so the
+ * format must be recoverable from raw argv. Only a valid `--format <fmt>` /
+ * `--format=<fmt>` selects a machine format; an invalid value keeps the
+ * human-readable fallback (the value itself is reported as E00).
+ */
+function formatFromArgv(argv: readonly string[]): OutputFormat | null {
+  const valid: readonly OutputFormat[] = ['pretty', 'lines', 'json', 'markdown'];
+  const candidate = (value: string | undefined): OutputFormat | null =>
+    value !== undefined && (valid as readonly string[]).includes(value)
+      ? (value as OutputFormat)
+      : null;
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index] as string;
+    if (argument.startsWith('--format=')) return candidate(argument.slice('--format='.length));
+    if (argument === '--format') return candidate(argv[index + 1]);
+  }
+  return null;
+}
+
+/**
+ * ANX-E03/E11 use the argv format before createContext succeeds. `run` is not
+ * re-entrant (the CLI process handles one invocation); tests and embedders call
+ * it sequentially, so a module-level hint is sufficient and avoids threading a
+ * parameter through every command handler.
+ */
+let earlyFormatHint: OutputFormat | null = null;
 
 /**
  * Phase 08 execution-mode log. It is deliberately written to stderr so JSON /
@@ -104,14 +139,12 @@ function executionReporter(context: CliContext): (event: BuildExecutionEvent) =>
 
 function parseConcurrency(raw: unknown): number | undefined {
   if (raw === undefined) return undefined;
-  const parsed = Number.parseInt(String(raw), 10);
-  if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 32) {
-    throw nexusError('E00', '--concurrency must be an integer between 1 and 32', {
-      reason: `received ${JSON.stringify(raw)}`,
-      suggestion: 'Pass --concurrency <1..32> or use --serial.',
-    });
-  }
-  return parsed;
+  const parsed = parseStrictInteger(
+    typeof raw === 'string' || typeof raw === 'number' ? raw : String(raw),
+    '--concurrency',
+    { min: 1, max: 32 },
+  );
+  return parsed ?? undefined;
 }
 
 /** Early failures (argument parsing, Node gate) have no CliContext yet. */
@@ -141,15 +174,97 @@ function reportError(error: unknown, format: OutputFormat, color = autoColor()):
   return exitCode;
 }
 
+/**
+ * ANX-E04: re-exported so the entry installs the broken-pipe guard before the
+ * CLI (and anemia-core) is dynamically imported.
+ */
+export { installBrokenPipeGuard } from './io.js';
+
+function displayPath(cwd: string, value: string): string {
+  if (!path.isAbsolute(value)) return value.replaceAll('\\', '/');
+  const relative = path.relative(cwd, value).replaceAll('\\', '/');
+  if (relative === '' || relative.startsWith('..') || path.isAbsolute(relative)) {
+    return path.basename(value);
+  }
+  return relative;
+}
+
+/**
+ * ANX-E11: an explicit `--output-file` path is user input, so write failures are
+ * usage/permission errors (E00/E22) and must never echo an absolute host path or
+ * be misreported as an internal E23 with exit 70.
+ */
+function writeOutputFile(context: CliContext, text: string): void {
+  const outputFile = context.outputFile;
+  if (outputFile === null) return;
+  const target = path.resolve(context.cwd, outputFile);
+  try {
+    fs.writeFileSync(target, `${text}\n`, 'utf8');
+  } catch (error) {
+    const code =
+      typeof error === 'object' && error !== null
+        ? String((error as NodeJS.ErrnoException).code ?? '')
+        : '';
+    const shown = displayPath(context.cwd, outputFile);
+    const suggestion =
+      'Create the parent directory first, choose a writable path, or omit --output-file to write to stdout.';
+    if (code === 'EACCES' || code === 'EPERM') {
+      throw nexusError('E22', 'cannot write --output-file', {
+        reason: `permission denied for ${shown}`,
+        suggestion,
+        evidence: { outputFile: shown, syscallCode: code },
+      });
+    }
+    const reason =
+      code === 'EISDIR'
+        ? `${shown} is a directory, not a file`
+        : code === 'ENOENT'
+          ? `the parent directory of ${shown} does not exist`
+          : `${shown} could not be written${code === '' ? '' : ` (${code})`}`;
+    throw nexusError('E00', 'cannot write --output-file', {
+      reason,
+      suggestion,
+      evidence: { outputFile: shown, syscallCode: code },
+    });
+  }
+  if (!context.quiet) writeStderr(`wrote ${displayPath(context.cwd, outputFile)}`);
+}
+
 async function execute(command: Command, handler: ActionHandler): Promise<void> {
   let context: CliContext;
   try {
     context = createContext(command.optsWithGlobals(), command.name());
   } catch (error) {
-    process.exitCode = reportError(error, fallbackFormat());
+    process.exitCode = reportError(error, earlyFormatHint ?? fallbackFormat());
     return;
   }
   try {
+    // ANX-E05: `--cursor` is a pagination token, not a generic "skip N items"
+    // switch. Only commands that feed it into the core pagination API accept
+    // it; the render layer no longer slices complete result sets.
+    if (context.cursor !== null && !CURSOR_COMMANDS.has(command.name())) {
+      throw nexusError('E00', `--cursor is not supported by ${command.name()}`, {
+        reason: 'this command does not implement cursor pagination',
+        suggestion:
+          'Use --cursor only with `nex context`, or narrow the query with --root/--roots.',
+      });
+    }
+    // ANX-E12: `--no-truncate` is only wired for context in 1.0; other
+    // commands reject it instead of accepting a flag that changes nothing.
+    if (context.noTruncate && !NO_TRUNCATE_COMMANDS.has(command.name())) {
+      throw nexusError('E00', `--no-truncate is not supported by ${command.name()}`, {
+        reason: 'only `nex context` can request complete output in this release',
+        suggestion: 'Use --no-truncate with `nex context`, or narrow the query.',
+      });
+    }
+    // ANX-E22: `mcp` owns stdio for the protocol; reject --output-file before
+    // the server starts instead of after the handler returns.
+    if (command.name() === 'mcp' && context.outputFile !== null) {
+      throw nexusError('E00', 'mcp does not support --output-file', {
+        reason: 'the MCP server owns the stdio channels',
+        suggestion: 'Omit --output-file; MCP output is the JSON-RPC stream.',
+      });
+    }
     const outcome = await handler(context, command);
     if (context.compact && context.format === 'pretty' && !context.quiet) {
       writeStderr('--compact is ignored with --format pretty');
@@ -157,30 +272,21 @@ async function execute(command: Command, handler: ActionHandler): Promise<void> 
     if (context.verbose && !context.quiet) {
       writeStderr(`format=${context.format} root=${context.root ?? context.roots ?? 'activeRoot'}`);
     }
-    if (context.cursorOffset > 0) {
-      const items = outcome.data.items;
-      if (Array.isArray(items)) {
-        const remaining = items.slice(context.cursorOffset);
-        outcome.data = {
-          ...outcome.data,
-          items: remaining,
-          truncated: true,
-          nextCursor: null,
-          notes: [
-            ...(Array.isArray(outcome.data.notes) ? outcome.data.notes.map(String) : []),
-            `cursor offset ${context.cursorOffset} applied`,
-          ],
-        };
-        const counts = outcome.data.counts;
-        if (typeof counts === 'object' && counts !== null) {
-          outcome.data.counts = {
-            ...(counts as Record<string, unknown>),
-            returned: remaining.length,
-          };
-        }
-      }
-    }
     if (outcome.skipRender === true) {
+      // ANX-E22: schema/Vue-map modes return raw text so --output-file works;
+      // modes without text (mcp) reject the flag rather than ignoring it.
+      if (outcome.rawOutput === undefined) {
+        if (context.outputFile !== null) {
+          throw nexusError('E00', `${command.name()} does not support --output-file`, {
+            reason: 'this mode owns the stdout channel and has no renderable payload',
+            suggestion: 'Redirect stdout yourself, or omit --output-file.',
+          });
+        }
+      } else if (context.outputFile !== null) {
+        writeOutputFile(context, outcome.rawOutput);
+      } else {
+        writeStdout(outcome.rawOutput);
+      }
       process.exitCode = outcome.exitCode;
       return;
     }
@@ -192,13 +298,12 @@ async function execute(command: Command, handler: ActionHandler): Promise<void> 
       {
         color: context.color,
         width: context.width,
+        wrap: context.widthExplicit,
         explain: context.explain,
       },
     );
     if (context.outputFile !== null) {
-      const target = path.resolve(context.cwd, context.outputFile);
-      fs.writeFileSync(target, `${text}\n`, 'utf8');
-      if (!context.quiet) writeStderr(`wrote ${context.outputFile}`);
+      writeOutputFile(context, text);
     } else {
       writeStdout(text);
     }
@@ -222,6 +327,162 @@ function selectedRootIds(opts: Record<string, unknown>): string[] | undefined {
   return undefined;
 }
 
+/**
+ * ANX-E18: path targets must be echoed project-relative with `/` separators,
+ * never as the absolute or backslashed string the user typed.
+ */
+function normalizeFileTarget(target: string, projectRoot: string, cwd: string): string {
+  const absolute = path.resolve(cwd, target);
+  const relative = path.relative(projectRoot, absolute).replaceAll('\\', '/');
+  if (relative === '') return '.';
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    return path.basename(absolute);
+  }
+  return relative;
+}
+
+/**
+ * ANX-E19: discovery reasons may embed host absolute paths and TypeScript's
+ * internal assertion text. Rewrite them to project-relative, actionable text
+ * before they reach any output format.
+ */
+function sanitizeInitReason(reason: string, projectRoot: string): string {
+  let text = reason;
+  for (const base of new Set([projectRoot, process.cwd()])) {
+    const posix = base.replaceAll('\\', '/');
+    if (posix !== '') {
+      text = text.split(posix).join('.');
+      text = text.split(base).join('.');
+    }
+  }
+  text = text.replaceAll('\\\\', '/').replaceAll('\\', '/');
+  if (/debug failure/i.test(text) || /expected\s.*===\s/i.test(text)) {
+    return 'tsconfig could not be parsed (TypeScript internal assertion); check its JSON syntax and "extends" chain';
+  }
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+type RootStatusView = StatusReport['roots'][number];
+
+/**
+ * ANX-E02: a 0-byte index.db can be opened by SQLite but has no committed
+ * build, so core status still reported ready/fresh. Detect it in the CLI layer
+ * (no core edit allowed here) and downgrade the root to failed/db-empty.
+ */
+function markEmptyIndexDatabases(projectRoot: string, roots: RootStatusView[]): string[] {
+  const warnings: string[] = [];
+  for (const root of roots) {
+    const dbPath = path.join(projectRoot, '.nexus', 'roots', root.rootId, 'index.db');
+    let empty = false;
+    try {
+      const stat = fs.statSync(dbPath);
+      empty = stat.isFile() && stat.size === 0;
+    } catch {
+      // Missing/unreadable databases are already reported by core status.
+    }
+    if (!empty) continue;
+    if (root.state !== 'failed' || root.staleness !== 'failed') {
+      root.state = 'failed';
+      root.staleness = 'failed';
+    }
+    if (!root.staleReason.includes('db-empty')) {
+      root.staleReason = ['db-empty', ...root.staleReason];
+    }
+    if (root.error === null) root.error = 'index.db is empty';
+    warnings.push(`root ${root.rootId}: index.db is empty; run \`nex build --rebuild\``);
+  }
+  return warnings;
+}
+
+function worstStaleness(roots: RootStatusView[]): StatusReport['staleness'] {
+  const values = roots.map((root) => root.staleness);
+  if (values.includes('failed')) return 'failed';
+  if (values.includes('stale')) return 'stale';
+  if (values.includes('dirty')) return 'dirty';
+  if (values.includes('indexing')) return 'indexing';
+  return 'fresh';
+}
+
+function sumCoverage(roots: RootStatusView[]): StatusReport['coverage'] {
+  const coverage: StatusReport['coverage'] = { ...emptyCoverage() };
+  for (const root of roots) {
+    coverage.filesCovered += root.coverage.filesCovered;
+    coverage.filesSkipped += root.coverage.filesSkipped;
+    coverage.filesIgnored += root.coverage.filesIgnored;
+    coverage.filesFailed += root.coverage.filesFailed;
+    coverage.resolved += root.coverage.resolved;
+    coverage.unresolved += root.coverage.unresolved;
+    coverage.unmapped += root.coverage.unmapped;
+    coverage.filteredInternal += root.coverage.filteredInternal ?? 0;
+    coverage.styleFiles = (coverage.styleFiles ?? 0) + (root.coverage.styleFiles ?? 0);
+    coverage.styleEdges = (coverage.styleEdges ?? 0) + (root.coverage.styleEdges ?? 0);
+    coverage.styleResolved = (coverage.styleResolved ?? 0) + (root.coverage.styleResolved ?? 0);
+    coverage.styleUnresolved =
+      (coverage.styleUnresolved ?? 0) + (root.coverage.styleUnresolved ?? 0);
+    coverage.dependencies = (coverage.dependencies ?? 0) + (root.coverage.dependencies ?? 0);
+    coverage.calls = (coverage.calls ?? 0) + (root.coverage.calls ?? 0);
+    coverage.crossRootEdges = (coverage.crossRootEdges ?? 0) + (root.coverage.crossRootEdges ?? 0);
+    coverage.architectureViolations =
+      (coverage.architectureViolations ?? 0) + (root.coverage.architectureViolations ?? 0);
+  }
+  return coverage;
+}
+
+/**
+ * ANX-E07 + ANX-E02: apply the global `--root`/`--roots` selection to status,
+ * report E16 for explicitly unknown roots, then downgrade 0-byte databases.
+ */
+function refineStatusReport(
+  report: StatusReport,
+  projectRoot: string,
+  opts: Record<string, unknown>,
+): StatusReport {
+  const selected = selectedRootIds(opts);
+  let roots = report.roots;
+  if (selected !== undefined) {
+    const known = new Set(report.roots.map((root) => root.rootId));
+    const unknown = selected.filter((rootId) => !known.has(rootId));
+    if (unknown.length > 0) {
+      throw nexusError('E16', 'root not found', {
+        reason: `unknown root selector: ${unknown.join(', ')}`,
+        suggestion: `Use one of: ${[...known].sort().join(', ') || '(no roots discovered)'}.`,
+        evidence: { requested: unknown, known: [...known].sort() },
+      });
+    }
+    const wanted = new Set(selected);
+    roots = report.roots.filter((root) => wanted.has(root.rootId));
+  }
+  const dbWarnings = markEmptyIndexDatabases(projectRoot, roots);
+  const staleness = worstStaleness(roots);
+  const activeRoot =
+    roots.find((root) => root.rootId === report.activeRoot)?.rootId ?? roots[0]?.rootId ?? null;
+  const coverage = sumCoverage(roots);
+  return {
+    ...report,
+    roots,
+    staleness: report.state === 'uninitialized' ? report.staleness : staleness,
+    activeRoot,
+    coverage,
+    counts: {
+      ...report.counts,
+      total: roots.length,
+      returned: roots.length,
+      partial: staleness === 'fresh' ? 0 : roots.length,
+    },
+    warnings:
+      dbWarnings.length === 0
+        ? report.warnings
+        : [
+            ...report.warnings,
+            ...dbWarnings.map((message) => ({
+              code: 'E19',
+              message,
+              severity: 'warning' as const,
+            })),
+          ],
+  };
+}
+
 function emptyCoverage(): Coverage {
   return {
     filesCovered: 0,
@@ -232,6 +493,48 @@ function emptyCoverage(): Coverage {
     unresolved: 0,
     unmapped: 0,
     filteredInternal: 0,
+  };
+}
+
+/** Symbol kinds accepted by `search --type` (core SymbolKind union). */
+const SEARCH_KINDS: readonly string[] = [
+  'fn',
+  'class',
+  'var',
+  'interface',
+  'type',
+  'enum',
+  'ns',
+  'component',
+  'composable',
+];
+
+interface SearchFilters {
+  kind?: string;
+  pathPrefix?: string;
+  publicOnly?: boolean;
+}
+
+/** ANX-E17: an unknown `--type` used to return 0 hits as if the symbol was absent. */
+function searchFiltersOf(opts: Record<string, unknown>): SearchFilters {
+  if (opts.public === true && opts.internal === true) {
+    throw nexusError('E00', '--public and --internal are mutually exclusive', {
+      reason: 'both filters were provided',
+      suggestion: 'Pass either --public or --internal.',
+    });
+  }
+  const kind = typeof opts.type === 'string' ? opts.type.trim() : undefined;
+  if (kind !== undefined && kind !== '' && !SEARCH_KINDS.includes(kind)) {
+    throw nexusError('E00', 'invalid --type value', {
+      reason: `expected one of ${SEARCH_KINDS.join(', ')}, received ${JSON.stringify(kind)}`,
+      suggestion: `Use --type ${SEARCH_KINDS.join('|')}.`,
+      evidence: { validValues: [...SEARCH_KINDS] },
+    });
+  }
+  return {
+    kind: kind === '' ? undefined : kind,
+    pathPrefix: typeof opts.path === 'string' ? opts.path : undefined,
+    publicOnly: opts.public === true ? true : opts.internal === true ? false : undefined,
   };
 }
 
@@ -278,13 +581,40 @@ function selfInfo(context: CliContext): StatusReport['self'] {
 }
 
 /**
- * Absolute path of the script an MCP client should launch. Running through a
- * bin shim or from source (tests) falls back to the module URL.
+ * Absolute path of the script an MCP client should launch. In the built dist the
+ * single bundled entry is `dist/main.js` (matches `import.meta.url`); from
+ * source (tsx/vitest) `import.meta.url` is the internal `cli.ts`, so prefer the
+ * real entry (`main.ts`) from argv instead of pointing clients at a module that
+ * is not the executable entry (ANX-E23).
  */
 function entryScriptPath(): string {
+  const modulePath = fileURLToPath(import.meta.url);
+  if (/[\\/]main\.[cm]?js$/.test(modulePath)) return modulePath;
   const invoked = process.argv[1] ?? '';
-  if (/\.[cm]?js$/.test(invoked)) return path.resolve(invoked);
-  return fileURLToPath(import.meta.url);
+  if (invoked !== '' && /[\\/]main\.[cm]?[jt]s$/.test(invoked) && fs.existsSync(invoked)) {
+    return path.resolve(invoked);
+  }
+  // Source mode: this module is `cli.ts`, so the executable entry is its
+  // sibling `main.ts`/`main.js` rather than the internal command module.
+  const sibling = path.join(path.dirname(modulePath), `main${path.extname(modulePath)}`);
+  if (sibling !== modulePath && fs.existsSync(sibling)) return sibling;
+  return fileURLToPath(new URL('./main.js', import.meta.url));
+}
+
+/** Command prefix that can execute a `.ts` entry (source/tsx mode). */
+function sourceRunner(entry: string): { command: string; args: string[] } {
+  if (!/\.[cm]?ts$/.test(entry)) return { command: process.execPath, args: [entry] };
+  try {
+    const require = createRequire(import.meta.url);
+    const tsxRoot = path.dirname(require.resolve('tsx/package.json'));
+    const tsxCli = path.join(tsxRoot, 'dist', 'cli.mjs');
+    if (fs.existsSync(tsxCli)) {
+      return { command: process.execPath, args: [tsxCli, entry] };
+    }
+  } catch {
+    // tsx is not installed; fall through to a plain node launch.
+  }
+  return { command: process.execPath, args: [entry] };
 }
 
 function addExamples(command: Command, examples: readonly string[]): Command {
@@ -334,24 +664,26 @@ export function buildProgram(): Command {
   program
     .name('nex')
     .description(
-      'Anemia Nexus — deterministic index for change audit and API governance (0.1.3 preview)',
+      `Anemia Nexus — deterministic index for change audit and API governance (${PACKAGE_VERSION})`,
     )
     .version(
-      versionString({ projectRoot: process.cwd() }),
+      // ANX-E14: discover the enclosing project so `-v` reports the build
+      // fingerprint from a monorepo sub-directory too.
+      versionString({ projectRoot: findProjectRoot(process.cwd()) }),
       '-v, --version',
       'print package, Node and build fingerprint',
     )
     .option('--format <fmt>', 'output format: pretty | lines | json | markdown')
     .option('--color <mode>', 'color mode for pretty: auto | always | never')
     .option('--no-color', 'disable color (same as --color never)')
-    .option('--width <n>', 'pretty width (default: min(COLUMNS, 120))')
-    .option('--pager <mode>', 'pretty pager: auto | off')
+    .option('--width <n>', 'pretty width (integer; default: min(COLUMNS, 120))')
+    .option('--pager <mode>', 'pretty pager: only off is implemented')
     .option('--compact', 'compact output (ignored with pretty)')
     .option('--verbose', 'write diagnostics to stderr')
     .option('--quiet', 'suppress progress and hints')
     .option('--explain', 'include relation evidence')
-    .option('--no-truncate', 'request complete output')
-    .option('--budget-hint <tokens>', 'soft token budget hint')
+    .option('--no-truncate', 'request complete output (supported by context)')
+    .option('--budget-hint <tokens>', 'reserved; not implemented (use defaults.budgets)')
     .option('--cursor <token>', 'continue from a cursor token')
     .option('--output-file <path>', 'write the result to an explicit file')
     .option('--root <rootId>', 'select one root')
@@ -412,7 +744,7 @@ export function buildProgram(): Command {
       .command('init')
       .description('discover roots and write .nexus/ configuration (default: all roots)')
       .helpGroup('Lifecycle')
-      .option('--roots <sel>', 'select roots: all (default) or comma-separated ids', 'all')
+      .option('--roots <sel>', 'select roots: all (default) or comma-separated ids')
       .option('--no-write-config', 'print the plan without writing .nexus/ configuration')
       .addOption(
         new Option('--write-config', 'compatibility alias; writing is the default').hideHelp(),
@@ -424,9 +756,19 @@ export function buildProgram(): Command {
   init.action(async (_options, command: Command) => {
     await execute(command, async (context) => {
       const opts = command.optsWithGlobals() as Record<string, unknown>;
+      // ANX-E13: no default on init's own --roots. The global selector is
+      // `--root`/`--roots`; treating a commander default as user input made
+      // `init --root ui` look like both selectors were passed.
+      const selected = selectedRootIds(opts);
+      const rootsSelection =
+        selected === undefined || selected.length === 0
+          ? 'all'
+          : typeof opts.roots === 'string' && opts.roots.trim() !== ''
+            ? opts.roots
+            : selected.join(',');
       const result = await runInit({
         projectRoot: context.projectRoot,
-        roots: typeof opts.roots === 'string' ? opts.roots : 'all',
+        roots: rootsSelection,
         writeConfig: opts.writeConfig !== false,
         yes: context.yes,
         force: opts.force === true,
@@ -436,14 +778,22 @@ export function buildProgram(): Command {
       // Guard against the nested `.nexus/` trap: if an enclosing project already
       // exists, tell the user instead of silently initialising a second one.
       const enclosing = findProjectRoot(context.cwd);
+      const enclosingLabel = path.relative(context.projectRoot, enclosing).replaceAll('\\', '/');
       const nestedNotes =
         enclosing !== context.projectRoot &&
         fs.existsSync(path.join(enclosing, '.nexus', 'nexus.config.json'))
           ? [
-              `an existing Nexus project was found at ${enclosing}; running init here creates a nested workspace (run \`nex status\` from there instead)`,
+              `an existing Nexus project was found at ${enclosingLabel === '' ? '.' : enclosingLabel}; running init here creates a nested workspace (run \`nex status\` from there instead)`,
             ]
           : [];
       const messages = [...result.messages, ...nestedNotes];
+      // ANX-E19: no absolute host paths (or TS internal assertion text) in the
+      // candidates; the lines renderer prints the first reason for excluded
+      // candidates so users know why a package was not selected.
+      const candidates = result.candidates.map((candidate) => ({
+        ...candidate,
+        reasons: candidate.reasons.map((reason) => sanitizeInitReason(reason, context.projectRoot)),
+      }));
       return {
         data: {
           command: 'init',
@@ -451,7 +801,7 @@ export function buildProgram(): Command {
           wouldWrite: result.wouldWrite,
           existingConfig: result.existingConfig,
           selected: result.selected,
-          candidates: result.candidates,
+          candidates,
           messages,
           counts: emptyCounts(result.candidates.length),
           coverage: emptyCoverage(),
@@ -484,15 +834,9 @@ export function buildProgram(): Command {
   build.action(async (_options, command: Command) => {
     await execute(command, async (context) => {
       const opts = command.optsWithGlobals() as Record<string, unknown>;
-      if (opts.budgetMb !== undefined) {
-        const parsed = Number.parseInt(String(opts.budgetMb), 10);
-        if (!Number.isInteger(parsed) || parsed <= 0) {
-          throw nexusError('E00', '--budget-mb must be a positive integer', {
-            reason: `received ${JSON.stringify(opts.budgetMb)}`,
-            suggestion: 'Pass --budget-mb <positive integer>.',
-          });
-        }
-      }
+      // ANX-E15: --budget-mb must reach buildWorkspace (it used to be parsed
+      // and discarded); --rebuild is read and forwarded as forceFull.
+      const budgetMB = parseStrictInteger(opts.budgetMb, '--budget-mb', { min: 1 }) ?? undefined;
       const concurrency = parseConcurrency(opts.concurrency);
       // Config load is explicit here so a missing/unsafe config fails before scanning.
       const loadedConfig = await loadConfig({
@@ -508,6 +852,8 @@ export function buildProgram(): Command {
         serial: opts.serial === true,
         concurrency,
         selectedRootIds: selectedRootIds(opts),
+        budgetMB,
+        forceFull: opts.rebuild === true,
       }).finally(() => progress.finish());
       const failedRoots = result.failedRoots;
       const coverage = emptyCoverage();
@@ -538,6 +884,13 @@ export function buildProgram(): Command {
           totalMs: result.totalMs,
           resources: result.resources ?? null,
           execution: result.execution ?? null,
+          // ANX-E15: surface the options actually handed to buildWorkspace; the
+          // scheduler summary reports its own derived budget, not the hint.
+          budgetHintMB: budgetMB ?? null,
+          fullRebuild: opts.rebuild === true,
+          // ANX-E26 (Info): the build/update envelope reuses `counts`, but its
+          // units differ from query envelopes: total = symbols, certain =
+          // resolved references, partial = unresolved references.
           counts: {
             total: symbols,
             returned: symbols,
@@ -574,17 +927,7 @@ export function buildProgram(): Command {
   update.action(async (_options, command: Command) => {
     await execute(command, async (context) => {
       const opts = command.optsWithGlobals() as Record<string, unknown>;
-      let budgetMB: number | undefined;
-      if (opts.budgetMb !== undefined) {
-        const parsed = Number.parseInt(String(opts.budgetMb), 10);
-        if (!Number.isInteger(parsed) || parsed <= 0) {
-          throw nexusError('E00', '--budget-mb must be a positive integer', {
-            reason: `received ${JSON.stringify(opts.budgetMb)}`,
-            suggestion: 'Pass --budget-mb <positive integer>.',
-          });
-        }
-        budgetMB = parsed;
-      }
+      const budgetMB = parseStrictInteger(opts.budgetMb, '--budget-mb', { min: 1 }) ?? undefined;
       const loadedConfig = await loadConfig({
         projectRoot: context.projectRoot,
         trustConfig: context.trustConfig,
@@ -644,6 +987,7 @@ export function buildProgram(): Command {
           resources: result.resources ?? null,
           execution: result.execution ?? null,
           recovery: result.recovery ?? null,
+          // ANX-E26 (Info): same envelope note as build; see above.
           counts: {
             total: symbols,
             returned: symbols,
@@ -677,15 +1021,27 @@ export function buildProgram(): Command {
     await execute(command, async (context) => {
       const opts = command.optsWithGlobals() as Record<string, unknown>;
       if (opts.jsonSchema === true) {
-        writeStdout(JSON.stringify(statusJsonSchema(), null, 2));
-        return { data: {}, exitCode: 0, skipRender: true };
+        return {
+          data: {},
+          exitCode: 0,
+          skipRender: true,
+          rawOutput: JSON.stringify(statusJsonSchema(), null, 2),
+        };
       }
-      const report = await statusReport({
-        projectRoot: context.projectRoot,
-        cwd: context.cwd,
-        trustConfig: context.trustConfig,
-        self: selfInfo(context),
-      });
+      const report = refineStatusReport(
+        await statusReport({
+          projectRoot: context.projectRoot,
+          cwd: context.cwd,
+          trustConfig: context.trustConfig,
+          self: selfInfo(context),
+        }),
+        context.projectRoot,
+        opts,
+      );
+      // ANX-G05: status used to hardcode buildFingerprint:null. Use the active
+      // root's fingerprint (12-char prefix), matching the MCP status view.
+      const activeRoot =
+        report.roots.find((root) => root.rootId === report.activeRoot) ?? report.roots[0] ?? null;
       return {
         data: {
           command: 'status',
@@ -704,7 +1060,10 @@ export function buildProgram(): Command {
           projectRoot: report.projectRoot,
           truncated: false,
           nextCursor: null,
-          buildFingerprint: null,
+          buildFingerprint:
+            activeRoot === null || activeRoot.buildFingerprint === null
+              ? null
+              : activeRoot.buildFingerprint.slice(0, 12),
           degraded: [...new Set(report.roots.flatMap((root) => root.degraded))].sort(),
           notes: [],
         },
@@ -740,9 +1099,16 @@ export function buildProgram(): Command {
         });
       }
       if (opts.mcp === true) {
-        const entry = process.argv[1] ?? '';
+        const entry = entryScriptPath();
+        const launch = sourceRunner(entry);
         const probe = await withProbeDirectory((cwd) =>
-          probeMcpServer({ entry, cwd, timeoutMs: 20_000 }),
+          probeMcpServer({
+            entry,
+            cwd,
+            command: launch.command,
+            args: [...launch.args, 'mcp'],
+            timeoutMs: 20_000,
+          }),
         );
         const check = {
           id: 'mcp',
@@ -788,14 +1154,20 @@ export function buildProgram(): Command {
           projectRoot: context.projectRoot,
           file: opts.dumpVueMap,
         });
-        writeStdout(JSON.stringify(dump, null, 2));
-        return { data: {}, exitCode: 0, skipRender: true };
+        return {
+          data: {},
+          exitCode: 0,
+          skipRender: true,
+          rawOutput: JSON.stringify(dump, null, 2),
+        };
       }
       if (opts.repair === true) {
         if (!context.yes) {
-          if (!context.isTTY || context.nonInteractive) {
+          // ANX-E09: interactivity is a property of stdin, not stdout. A TTY
+          // stdout with a redirected stdin must fail fast instead of blocking.
+          if (process.stdin.isTTY !== true || context.nonInteractive) {
             throw nexusError('E00', 'doctor --repair requires --yes in non-interactive mode', {
-              reason: 'repair is destructive and no confirmation was possible',
+              reason: 'repair is destructive and no confirmation was possible (stdin is not a TTY)',
               suggestion: 'Re-run with `nex doctor --repair --yes`.',
             });
           }
@@ -855,8 +1227,12 @@ export function buildProgram(): Command {
       }
       if (opts.schema === true) {
         const report = await runDoctor({ projectRoot: context.projectRoot, schemaOnly: true });
-        writeStdout(JSON.stringify(report.schema ?? {}, null, 2));
-        return { data: {}, exitCode: 0, skipRender: true };
+        return {
+          data: {},
+          exitCode: 0,
+          skipRender: true,
+          rawOutput: JSON.stringify(report.schema ?? {}, null, 2),
+        };
       }
       const report = await runDoctor({
         projectRoot: context.projectRoot,
@@ -940,7 +1316,6 @@ export function buildProgram(): Command {
       .description('complete reference set for one symbol')
       .helpGroup('Query')
       .option('--no-template', 'exclude Vue template edges')
-      .option('--depth <n>', 'relation depth')
       .option('--include-heuristic', 'include heuristic edges'),
     ['nex references useButton', 'nex references s_7f3k9m2q1x8b4c6d --format json'],
   );
@@ -970,15 +1345,20 @@ export function buildProgram(): Command {
     });
   });
 
-  const search = addExamples(
-    program
-      .command('search [term]')
-      .description('fuzzy search: symbols, paths and filenames (globs allowed)')
-      .helpGroup('Query')
-      .option('--type <kind>', 'symbol kind')
+  const applySearchOptions = (target: Command): Command =>
+    target
+      .option('--type <kind>', `symbol kind (${SEARCH_KINDS.join('|')})`)
       .option('--path <glob>', 'restrict to a path prefix or glob')
       .option('--public', 'public symbols only')
-      .option('--internal', 'internal symbols only'),
+      .option('--internal', 'internal symbols only');
+
+  const search = addExamples(
+    applySearchOptions(
+      program
+        .command('search [term]')
+        .description('fuzzy search: symbols, paths and filenames (globs allowed)')
+        .helpGroup('Query'),
+    ),
     [
       'nex search useOver',
       'nex search "useOver*"',
@@ -988,68 +1368,43 @@ export function buildProgram(): Command {
       'nex search --type fn --path "src/components/**"',
     ],
   );
+  const runSearch = async (
+    context: CliContext,
+    command: Command,
+    term: string | undefined,
+  ): Promise<ActionOutcome> => {
+    const opts = command.optsWithGlobals() as Record<string, unknown>;
+    const filters = searchFiltersOf(opts);
+    const result = await querySearch(
+      {
+        projectRoot: context.projectRoot,
+        cwd: context.cwd,
+        rootId: context.root,
+        roots: context.roots,
+        trustConfig: context.trustConfig,
+      },
+      term ?? '',
+      filters,
+    );
+    return {
+      data: {
+        command: 'search',
+        ...envelopeFields(result.envelope),
+        files: result.files,
+        query: result.query,
+      },
+      exitCode: 0,
+    };
+  };
   search.action(async (term: string | undefined, _options, command: Command) => {
-    await execute(command, async (context) => {
-      const opts = command.optsWithGlobals() as Record<string, unknown>;
-      if (opts.public === true && opts.internal === true) {
-        throw nexusError('E00', '--public and --internal are mutually exclusive', {
-          reason: 'both filters were provided',
-          suggestion: 'Pass either --public or --internal.',
-        });
-      }
-      const result = await querySearch(
-        {
-          projectRoot: context.projectRoot,
-          cwd: context.cwd,
-          rootId: context.root,
-          roots: context.roots,
-          trustConfig: context.trustConfig,
-        },
-        term ?? '',
-        {
-          kind: typeof opts.type === 'string' ? opts.type : undefined,
-          pathPrefix: typeof opts.path === 'string' ? opts.path : undefined,
-          publicOnly: opts.public === true ? true : opts.internal === true ? false : undefined,
-        },
-      );
-      return {
-        data: {
-          command: 'search',
-          ...envelopeFields(result.envelope),
-          files: result.files,
-          query: result.query,
-        },
-        exitCode: 0,
-      };
-    });
+    await execute(command, async (context) => runSearch(context, command, term));
   });
 
-  const queryAlias = program
-    .command('query [term]', { hidden: true })
-    .description('compatibility alias for search');
+  const queryAlias = applySearchOptions(
+    program.command('query [term]', { hidden: true }).description('compatibility alias for search'),
+  );
   queryAlias.action(async (term: string | undefined, _options, command: Command) => {
-    await execute(command, async (context) => {
-      const result = await querySearch(
-        {
-          projectRoot: context.projectRoot,
-          cwd: context.cwd,
-          rootId: context.root,
-          roots: context.roots,
-          trustConfig: context.trustConfig,
-        },
-        term ?? '',
-        {},
-      );
-      return {
-        data: {
-          command: 'search',
-          ...envelopeFields(result.envelope),
-          files: result.files,
-          query: result.query,
-        },
-        exitCode: 0,
-      };
-    });
+    await execute(command, async (context) => runSearch(context, command, term));
   });
 
   const apiSnapshot = addExamples(
@@ -1196,11 +1551,31 @@ export function buildProgram(): Command {
         type as DependencyQueryType,
         opts.reverse === true,
       );
+      // ANX-E10: a target that is not in the index must fail like
+      // impact/context/preflight instead of returning exit 0 with a note.
+      const notes = Array.isArray(result.envelope.notes) ? result.envelope.notes.map(String) : [];
+      const notCovered = notes.find((note) => note.startsWith('not-covered:'));
+      if (result.envelope.items.length === 0 && notCovered !== undefined) {
+        throw nexusError('E05', 'deps target does not exist', {
+          reason: `${notCovered} (target is not covered by the selected roots)`,
+          suggestion:
+            'Check the path, run `nex build`, or pass a target that belongs to the index.',
+          evidence: {
+            target: typeof target === 'string' ? target : '',
+            basis: notes.filter((note) => note.startsWith('path-basis:')),
+          },
+        });
+      }
+      // ANX-E18: echo the resolved project-relative path, not the raw input.
+      const displayTarget =
+        (result.type === 'file' || result.type === 'style') && typeof target === 'string'
+          ? normalizeFileTarget(target, context.projectRoot, context.cwd)
+          : result.target;
       return {
         data: {
           command: 'deps',
           type: result.type,
-          target: result.target,
+          target: displayTarget,
           reverse: result.reverse,
           ...envelopeFields(result.envelope),
           architecture: {
@@ -1240,7 +1615,9 @@ export function buildProgram(): Command {
         trustConfig: context.trustConfig,
         target: target ?? '',
         symbol: typeof opts.symbol === 'string' ? opts.symbol : null,
-        depth: typeof opts.depth === 'string' ? Number.parseInt(opts.depth, 10) : undefined,
+        // ANX-E17/E24: `--depth abc` used to yield NaN -> depth:null; strict
+        // integer validation keeps the output type stable.
+        depth: parseStrictInteger(opts.depth, '--depth', { min: 0, max: 10 }) ?? undefined,
         includeTemplate: opts.template !== false,
       });
       const data = impactData(result);
@@ -1287,6 +1664,17 @@ export function buildProgram(): Command {
   preflight.action(async (target: string | undefined, _options, command: Command) => {
     await execute(command, async (context) => {
       const opts = command.optsWithGlobals() as Record<string, unknown>;
+      // ANX-E17: preflight is read-only, but --fail-on is still documented and
+      // must reject unknown levels instead of silently ignoring them.
+      if (opts.failOn !== undefined) {
+        const failOn = String(opts.failOn);
+        if (!['breaking', 'additive', 'ambiguous', 'warning', 'none'].includes(failOn)) {
+          throw nexusError('E00', 'invalid --fail-on value', {
+            reason: `expected breaking|additive|ambiguous|warning|none, received ${JSON.stringify(failOn)}`,
+            suggestion: 'Use --fail-on breaking|additive|ambiguous|warning|none.',
+          });
+        }
+      }
       const result = await runPreflight({
         projectRoot: context.projectRoot,
         cwd: context.cwd,
@@ -1297,7 +1685,7 @@ export function buildProgram(): Command {
         symbol: typeof opts.symbol === 'string' ? opts.symbol : null,
         task: typeof opts.task === 'string' ? opts.task : null,
         base: typeof opts.base === 'string' ? opts.base : null,
-        depth: typeof opts.depth === 'string' ? Number.parseInt(opts.depth, 10) : undefined,
+        depth: parseStrictInteger(opts.depth, '--depth', { min: 0, max: 10 }) ?? undefined,
       });
       const { exitCode, ...data } = result;
       return {
@@ -1445,17 +1833,6 @@ export function buildProgram(): Command {
   contextCommand.action(async (target: string | undefined, _options, command: Command) => {
     await execute(command, async (context) => {
       const opts = command.optsWithGlobals() as Record<string, unknown>;
-      const positive = (value: unknown, name: string, max = 400): number | undefined => {
-        if (value === undefined) return undefined;
-        const parsed = Number.parseInt(String(value), 10);
-        if (!Number.isInteger(parsed) || parsed < 0 || parsed > max) {
-          throw nexusError('E00', `${name} must be an integer between 0 and ${max}`, {
-            reason: `received ${JSON.stringify(value)}`,
-            suggestion: `Use ${name} 0..${max}.`,
-          });
-        }
-        return parsed;
-      };
       const parsed = await runContext({
         projectRoot: context.projectRoot,
         cwd: context.cwd,
@@ -1465,8 +1842,10 @@ export function buildProgram(): Command {
         task: typeof opts.task === 'string' ? opts.task : null,
         target: target ?? null,
         symbol: typeof opts.symbol === 'string' ? opts.symbol : null,
-        depth: positive(opts.depth, '--depth', 10),
-        contextLines: positive(opts.contextLines, '--context-lines', 400),
+        depth: parseStrictInteger(opts.depth, '--depth', { min: 0, max: 10 }) ?? undefined,
+        contextLines:
+          parseStrictInteger(opts.contextLines, '--context-lines', { min: 0, max: 400 }) ??
+          undefined,
         cursor: context.cursor,
         noTruncate: context.noTruncate,
       });
@@ -1499,17 +1878,7 @@ export function buildProgram(): Command {
   similar.action(async (query: string, _options, command: Command) => {
     await execute(command, async (context) => {
       const opts = command.optsWithGlobals() as Record<string, unknown>;
-      let top: number | undefined;
-      if (opts.top !== undefined) {
-        const parsed = Number.parseInt(String(opts.top), 10);
-        if (!Number.isInteger(parsed) || parsed < 1 || parsed > 50) {
-          throw nexusError('E00', '--top must be an integer between 1 and 50', {
-            reason: `received ${JSON.stringify(opts.top)}`,
-            suggestion: 'Use --top 1..50.',
-          });
-        }
-        top = parsed;
-      }
+      const top = parseStrictInteger(opts.top, '--top', { min: 1, max: 50 }) ?? undefined;
       const scope = typeof opts.scope === 'string' ? opts.scope : 'all';
       if (scope !== 'public' && scope !== 'all') {
         throw nexusError('E00', 'invalid --scope value', {
@@ -1550,20 +1919,8 @@ export function buildProgram(): Command {
   auditDuplicates.action(async (_options, command: Command) => {
     await execute(command, async (context) => {
       const opts = command.optsWithGlobals() as Record<string, unknown>;
-      let threshold: number | undefined;
-      if (opts.threshold !== undefined) {
-        const parsed =
-          typeof opts.threshold === 'number'
-            ? opts.threshold
-            : Number.parseFloat(String(opts.threshold));
-        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
-          throw nexusError('E00', '--threshold must be a number between 0 and 1', {
-            reason: `received ${JSON.stringify(opts.threshold)}`,
-            suggestion: 'Use --threshold 0..1 (default 0.8).',
-          });
-        }
-        threshold = parsed;
-      }
+      const threshold =
+        parseStrictNumber(opts.threshold, '--threshold', { min: 0, max: 1 }) ?? undefined;
       const scope = typeof opts.scope === 'string' ? opts.scope : 'all';
       if (scope !== 'public' && scope !== 'all') {
         throw nexusError('E00', 'invalid --scope value', {
@@ -1686,7 +2043,7 @@ export function buildProgram(): Command {
         throw nexusError('E24', `${name} is not provided`, {
           reason: 'this capability belongs to a later phase',
           suggestion:
-            '0.1.x does not provide `nex test`; use `npm test` for the repository test suite, or `nex doctor` for diagnosis.',
+            '1.0 does not provide `nex test`; use `npm test` for the repository test suite, or `nex doctor` for diagnosis.',
         });
       });
     });
@@ -1701,7 +2058,6 @@ export function buildProgram(): Command {
       .command(`${name} [args...]`, { hidden: true })
       .description(`compatibility alias for print ${asset}`)
       .option('--client <client>', 'mcp-config target: dsh | claude | cursor')
-      .allowUnknownOption(true)
       .allowExcessArguments(true);
     alias.action(async (_args: string[], _options, command: Command) => {
       await execute(command, async (context) => {
@@ -1720,7 +2076,7 @@ Compatibility aliases (not shown above):
   agents       -> print agents
   skill        -> print skill
 
-0.1.3 provides: init, build, update, status, doctor, symbol, references, search, deps, api-snapshot, api-diff, impact, preflight, postflight, verify, context, similar, audit-duplicates, print, mcp.
+${PACKAGE_VERSION} provides: init, build, update, status, doctor, symbol, references, search, deps, api-snapshot, api-diff, impact, preflight, postflight, verify, context, similar, audit-duplicates, print, mcp.
 Other commands return E24 "not provided"; they never return fake data.
 `,
   );
@@ -1765,19 +2121,21 @@ function prevalidateArgv(argv: readonly string[]): void {
 }
 
 export async function run(argv: readonly string[]): Promise<number> {
+  earlyFormatHint = formatFromArgv(argv);
+  const earlyFormat = earlyFormatHint ?? fallbackFormat();
   const earlyColor = colorFromArgv(argv);
   if (!nodeVersionSatisfied()) {
     const error = nexusError('E14', 'Node.js version is below the supported minimum', {
       reason: `current ${process.versions.node}, required >= 22.16.0`,
       suggestion: 'Upgrade Node.js to 22.16.0 or newer (nvm install 22.16.0).',
     });
-    writeStdout(renderError(error, fallbackFormat(), 1, earlyColor));
+    writeStdout(renderError(error, earlyFormat, 1, earlyColor));
     return 1;
   }
   try {
     prevalidateArgv(argv);
   } catch (error) {
-    return reportError(error, fallbackFormat(), earlyColor);
+    return reportError(error, earlyFormat, earlyColor);
   }
   const program = buildProgram();
   try {
@@ -1785,20 +2143,27 @@ export async function run(argv: readonly string[]): Promise<number> {
     return typeof process.exitCode === 'number' ? process.exitCode : 0;
   } catch (error) {
     if (error instanceof CommanderError) {
-      if (
-        error.code === 'commander.helpDisplayed' ||
-        error.code === 'commander.help' ||
-        error.code === 'commander.version'
-      ) {
+      if (error.code === 'commander.helpDisplayed' || error.code === 'commander.version') {
         return 0;
+      }
+      if (error.code === 'commander.help') {
+        // ANX-E08: bare `nex` and `nex help <unknown>` used to print nothing and
+        // exit 0 because every node had writeErr disabled. Commander routes
+        // these help requests to stderr; re-emit the help on stdout and return
+        // a consistent usage exit code.
+        if (error.exitCode === 0) return 0;
+        program.outputHelp();
+        return 64;
       }
       const usage = nexusError('E00', 'invalid command line', {
         reason: error.message,
         suggestion: 'Run `nex --help` or `nex <command> --help` for valid arguments.',
       });
-      return reportError(usage, fallbackFormat(), earlyColor);
+      return reportError(usage, earlyFormat, earlyColor);
     }
-    if (isNexusError(error)) return reportError(error, fallbackFormat(), earlyColor);
-    return reportError(error, fallbackFormat(), earlyColor);
+    if (isNexusError(error)) return reportError(error, earlyFormat, earlyColor);
+    return reportError(error, earlyFormat, earlyColor);
+  } finally {
+    earlyFormatHint = null;
   }
 }

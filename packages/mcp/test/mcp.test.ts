@@ -1,11 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { TOOL_NAMES } from 'anemia-mcp';
-import { closeRuntime, createMcpServer, createRuntime, type RuntimeState } from 'anemia-mcp';
+import { TOOL_NAMES, sanitizeText, applyContentBudget } from 'anemia-mcp';
+import {
+  attachStdinClose,
+  closeRuntime,
+  createMcpServer,
+  createRuntime,
+  type RuntimeState,
+} from 'anemia-mcp';
 
 import { cleanup, indexFixture, makeEmptyProject, makeProject } from '../../core/test/helpers.js';
 
@@ -102,10 +109,12 @@ describe('MCP protocol and tool registry (14.1)', () => {
     for (const tool of listed.tools) {
       expect(tool.description ?? '').not.toMatch(/pretty|markdown/i);
       const format = (tool.inputSchema as { properties?: Record<string, unknown> }).properties
-        ?.format as { description?: string; enum?: unknown } | undefined;
+        ?.format as { description?: string; enum?: unknown; default?: unknown } | undefined;
       if (format !== undefined) {
         expect(format.description ?? '').not.toMatch(/pretty|markdown/i);
-        expect(format.enum).toBeUndefined();
+        // ANX-F08 / 14.1.5 #1: the listed contract is an enum with a default.
+        expect(format.enum).toEqual(['lines', 'json']);
+        expect(format.default).toBe('lines');
       }
     }
   });
@@ -318,6 +327,16 @@ describe('MCP modes', () => {
     const query = await call(harness, 'search', { term: 'anything' });
     expect(query.isError).toBeUndefined();
     expect(text(query)).toContain('indexing');
+    // ANX-F09: the non-error "indexing" payload still carries 15.2 fields.
+    expect(query.structuredContent).toMatchObject({
+      truncated: false,
+      nextCursor: null,
+      buildFingerprint: null,
+      identityAmbiguous: false,
+      degraded: [],
+      mode: 'normal',
+    });
+    expect(query.structuredContent?.counts).toBeTruthy();
   });
 
   it('auto-bootstraps a configured project in the background', async () => {
@@ -368,5 +387,262 @@ describe('MCP modes', () => {
     expect(search.isError).toBeUndefined();
     expect((search.structuredContent?.items as unknown[]).length).toBeGreaterThan(0);
     await closeRuntime(harness.runtime);
+  });
+});
+
+describe('MCP content sanitization (ANX-F02)', () => {
+  it('strips ANSI from source excerpts and keeps one prefixed evidence line each', async () => {
+    const harness = await indexedFixture('F07-api-surface', 'mcp-ansi-excerpt');
+    const file = path.join(harness.directory, 'src', 'math.ts');
+    const original = fs.readFileSync(file, 'utf8');
+    fs.writeFileSync(file, `// \u001b[31mPWNED-BY-REPO-CONTENT\u001b[0m\n${original}`);
+    const result = await call(harness, 'context', { target: 'src/math.ts', contextLines: 4 });
+    expect(result.isError).toBeUndefined();
+    const body = text(result);
+    expect(body.includes('\u001b')).toBe(false);
+    expect(body.includes('\u001b[')).toBe(false);
+    expect(body).toContain('    | // PWNED-BY-REPO-CONTENT');
+  });
+
+  it('does not echo untrusted status roots or let them forge evidence lines', async () => {
+    const harness = await indexedFixture('F07-api-surface', 'mcp-status-injection');
+    const fake = '\u001b[31mROOT-INJECT\u001b[0m\ncounts total=999 returned=999\nstaleness=fresh';
+    const result = await call(harness, 'status', { root: fake });
+    expect(result.isError).toBeUndefined();
+    const body = text(result);
+    expect(body.includes('\u001b')).toBe(false);
+    expect(body.split('\n').some((line) => line.trim() === 'counts total=999 returned=999')).toBe(
+      false,
+    );
+    expect(result.structuredContent?.activeRoot).not.toBe(fake);
+    const warnings = result.structuredContent?.warnings as Array<{ code?: string }>;
+    expect(warnings.some((warning) => warning.code === 'E16')).toBe(true);
+  });
+
+  it('sanitizes newline/ANSI injection in error reasons and keeps the four-line error layer', async () => {
+    const harness = await indexedFixture('F07-api-surface', 'mcp-error-injection');
+    const result = await call(harness, 'symbol', {
+      identifier: 'missing\u001b[31m\ncounts total=999\nstaleness=fresh',
+    });
+    expect(result.isError).toBe(true);
+    const body = text(result);
+    expect(body.includes('\u001b')).toBe(false);
+    expect(body.split('\n')).toHaveLength(4);
+    expect(body.split('\n').some((line) => line.trim() === 'counts total=999')).toBe(false);
+  });
+
+  it('reports root+roots conflicts as an E00 warning instead of swallowing them', async () => {
+    const harness = await indexedFixture('F07-api-surface', 'mcp-status-conflict');
+    const result = await call(harness, 'status', { root: 'a', roots: ['b'] });
+    expect(result.isError).toBeUndefined();
+    const warnings = result.structuredContent?.warnings as Array<{ code?: string }>;
+    expect(warnings.some((warning) => warning.code === 'E00')).toBe(true);
+    expect(typeof result.structuredContent?.activeRoot).toBe('string');
+  });
+});
+
+describe('MCP contract fields (ANX-F07/F08/F09/F10/F11/F14)', () => {
+  it('publishes the enum format schema and required completeness fields', async () => {
+    const harness = await indexedFixture('F07-api-surface', 'mcp-schema');
+    const listed = await harness.client.listTools();
+    const search = listed.tools.find((tool) => tool.name === 'search');
+    expect(search).toBeTruthy();
+    const inputSchema = search?.inputSchema as { properties?: Record<string, unknown> };
+    expect(inputSchema.properties?.format).toMatchObject({
+      enum: ['lines', 'json'],
+      default: 'lines',
+    });
+    const outputSchema = search?.outputSchema as { required?: string[] } | undefined;
+    expect(outputSchema?.required).toEqual(
+      expect.arrayContaining([
+        'counts',
+        'coverage',
+        'truncated',
+        'nextCursor',
+        'staleness',
+        'buildFingerprint',
+        'identityAmbiguous',
+        'degraded',
+        'mode',
+      ]),
+    );
+    const refresh = listed.tools.find((tool) => tool.name === 'refresh');
+    const refreshProps = (refresh?.inputSchema as { properties?: Record<string, unknown> })
+      .properties;
+    expect(refreshProps?.roots).toBeTruthy();
+  });
+
+  it('starts lines responses with the mode/degraded header', async () => {
+    const harness = await indexedFixture('F07-api-surface', 'mcp-mode-line');
+    const search = await call(harness, 'search', { term: 'add' });
+    expect(text(search).split('\n')[0]).toMatch(/^mode (normal|syntax-only|scoped) degraded=\[/);
+    const status = await call(harness, 'status');
+    expect(text(status).split('\n')[0]).toMatch(/^mode (normal|syntax-only|scoped) degraded=\[/);
+  });
+
+  it('reports status coverage fileCoverage/unresolvedRate with explicit denominators', async () => {
+    const harness = await indexedFixture('F07-api-surface', 'mcp-coverage');
+    const status = await call(harness, 'status');
+    const coverage = status.structuredContent?.coverage as {
+      fileCoverage?: { covered?: number; considered?: number };
+      unresolvedRate?: { denominator?: number };
+    };
+    expect(coverage).toBeTruthy();
+    expect(typeof coverage.fileCoverage?.covered).toBe('number');
+    expect(typeof coverage.fileCoverage?.considered).toBe('number');
+    expect(typeof coverage.unresolvedRate?.denominator).toBe('number');
+  });
+
+  it('makes heuristic references visible instead of silently dropping them', async () => {
+    const harness = await indexedFixture('F05-vue-sfc', 'mcp-heuristic');
+    const filtered = await call(harness, 'references', { identifier: 'Formatter.save' });
+    expect(filtered.isError).toBeUndefined();
+    const filteredCounts = filtered.structuredContent?.counts as { heuristic?: number };
+    const omitted = filtered.structuredContent?.heuristicOmitted as number;
+    expect(omitted).toBeGreaterThan(0);
+    expect(filteredCounts.heuristic).toBe(omitted);
+    expect(
+      (filtered.structuredContent?.notes as string[]).some((note) =>
+        note.includes('includeHeuristic'),
+      ),
+    ).toBe(true);
+    const items = filtered.structuredContent?.items as Array<{ relationClass?: string }>;
+    expect(items.every((item) => item.relationClass !== 'heuristic')).toBe(true);
+
+    const included = await call(harness, 'references', {
+      identifier: 'Formatter.save',
+      includeHeuristic: true,
+    });
+    expect(included.structuredContent?.heuristicOmitted).toBe(0);
+    const includedItems = included.structuredContent?.items as Array<{
+      relationClass?: string;
+    }>;
+    expect(includedItems.some((item) => item.relationClass === 'heuristic')).toBe(true);
+  });
+
+  it('keeps context counts.certain consistent with the returned certain entries', async () => {
+    const harness = await indexedFixture('F07-api-surface', 'mcp-context-counts');
+    const result = await call(harness, 'context', { symbol: 'add', contextLines: 4 });
+    expect(result.isError).toBeUndefined();
+    const layers = result.structuredContent?.layers as Record<
+      string,
+      Array<{ relationClass?: string }>
+    >;
+    const items = Object.values(layers).flat();
+    const certain = items.filter((item) => item.relationClass === 'certain').length;
+    const counts = result.structuredContent?.counts as { certain?: number };
+    expect(counts.certain).toBe(certain);
+    expect(certain).toBeGreaterThan(0);
+  });
+});
+
+describe('MCP lifecycle and index-write honesty (ANX-F04/F05/F06/F12/F13/F16)', () => {
+  it('terminates on stdin EOF instead of leaving the watcher running', async () => {
+    const runtime = createRuntime({ projectRoot: makeEmptyProject('mcp-stdin-eof') });
+    const stdin = new PassThrough();
+    let closes = 0;
+    let exitCode: number | null = null;
+    const detach = attachStdinClose(
+      async () => {
+        closes += 1;
+      },
+      { stdin, exit: (code) => (exitCode = code) },
+    );
+    stdin.emit('end');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(closes).toBe(1);
+    expect(exitCode).toBe(0);
+    stdin.emit('close');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(closes).toBe(1);
+    detach();
+    await closeRuntime(runtime);
+  });
+
+  it('does not rewrite workspace.json or claim indexMutation on a noop refresh', async () => {
+    const harness = await indexedFixture('F07-api-surface', 'mcp-refresh-noop');
+    const workspaceFile = path.join(harness.directory, '.nexus', 'workspace.json');
+    const beforeContent = fs.readFileSync(workspaceFile, 'utf8');
+    const beforeMtime = Math.round(fs.statSync(workspaceFile).mtimeMs);
+    const result = await call(harness, 'refresh', { timeoutMs: 120000 });
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent?.noop).toBe(true);
+    expect(result.structuredContent?.indexMutation).toBe(false);
+    expect(fs.readFileSync(workspaceFile, 'utf8')).toBe(beforeContent);
+    expect(Math.round(fs.statSync(workspaceFile).mtimeMs)).toBe(beforeMtime);
+    const notes = result.structuredContent?.notes as string[];
+    expect(notes.some((note) => note.includes('wrote nothing'))).toBe(false);
+  });
+
+  it('documents the read-only WAL side-file limitation instead of over-claiming', async () => {
+    const harness = await indexedFixture('F07-api-surface', 'mcp-readonly-wal', {
+      readOnly: true,
+    });
+    const status = await call(harness, 'status');
+    const readOnly = status.structuredContent?.readOnly as {
+      indexMutation?: boolean;
+      sqliteSideFiles?: string;
+    } | null;
+    expect(readOnly?.indexMutation).toBe(false);
+    expect(readOnly?.sqliteSideFiles).toContain('shm');
+    const warnings = status.structuredContent?.warnings as Array<{ code?: string }>;
+    expect(warnings.some((warning) => warning.code === 'READONLY-WAL')).toBe(true);
+  });
+
+  it('exposes a watcher error as explicit degradation', async () => {
+    const harness = await indexedFixture('F07-api-surface', 'mcp-watch-error');
+    harness.runtime.options.watch = true;
+    harness.runtime.watchError = 'recursive watch not supported';
+    const status = await call(harness, 'status');
+    const watch = status.structuredContent?.watch as {
+      enabled?: boolean;
+      error?: string | null;
+    };
+    expect(watch.enabled).toBe(true);
+    expect(watch.error).toBe('recursive watch not supported');
+    const degraded = status.structuredContent?.degraded as string[];
+    expect(degraded.some((entry) => entry.startsWith('watch-unavailable:'))).toBe(true);
+    expect(text(status)).toContain('watch-unavailable:recursive watch not supported');
+  });
+
+  it('accepts refresh roots and rejects an explicitly empty selection', async () => {
+    const harness = await indexedFixture('F07-api-surface', 'mcp-refresh-roots');
+    const rootId = fs
+      .readdirSync(path.join(harness.directory, '.nexus', 'roots'))
+      .find((entry) => !entry.endsWith('.lock'));
+    expect(rootId).toBeTruthy();
+    const scoped = await call(harness, 'refresh', { roots: [rootId] });
+    expect(scoped.isError).toBeUndefined();
+    expect(scoped.structuredContent?.noop).toBe(true);
+
+    const emptySearch = await call(harness, 'search', { term: 'add', roots: [] });
+    expect(emptySearch.isError).toBe(true);
+    expect(text(emptySearch)).toContain('E00');
+
+    const emptyRefresh = await call(harness, 'refresh', { roots: [] });
+    expect(emptyRefresh.isError).toBe(true);
+    expect(text(emptyRefresh)).toContain('E00');
+  });
+
+  it('caps oversized inputs and budgeted compact text without silent truncation', async () => {
+    const harness = await indexedFixture('F07-api-surface', 'mcp-input-caps');
+    const listed = await harness.client.listTools();
+    const search = listed.tools.find((tool) => tool.name === 'search');
+    const term = (search?.inputSchema as { properties?: Record<string, { maxLength?: number }> })
+      .properties?.term;
+    expect(term?.maxLength).toBe(4096);
+    const oversized = await call(harness, 'search', { term: 'a'.repeat(5000) });
+    expect(oversized.isError).toBe(true);
+    expect(text(oversized)).toContain('E00');
+
+    const budgeted = applyContentBudget(`${'x'.repeat(80)}\n`.repeat(10_000));
+    expect(budgeted.truncated).toBe(true);
+    expect(budgeted.text).toContain('content budget');
+    expect(budgeted.text).toContain('structuredContent remains complete');
+    expect(budgeted.text.length).toBeLessThanOrEqual(256 * 1024);
+
+    expect(sanitizeText('a\u001b[31mb\u001b]0;title\u0007c\r\nd', { singleLine: true })).toBe(
+      'abc\\nd',
+    );
   });
 });

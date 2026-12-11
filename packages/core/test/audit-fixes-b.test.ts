@@ -276,9 +276,10 @@ void titles;
       relationClass: edge.relationClass,
       symbol: edge.symbolName,
     }));
-    expect(templateEdges.length, `template edges: ${JSON.stringify(templateSummary)}`).toBeGreaterThan(
-      0,
-    );
+    expect(
+      templateEdges.length,
+      `template edges: ${JSON.stringify(templateSummary)}`,
+    ).toBeGreaterThan(0);
     expect(
       templateSummary.filter((edge) => edge.relationClass === 'certain'),
       `certain template edges: ${JSON.stringify(templateSummary)}`,

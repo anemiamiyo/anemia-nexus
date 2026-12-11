@@ -5,6 +5,7 @@ import type {
   BlindSpot,
   Coverage,
   Counts,
+  DependencyRecord,
   ReferenceRecord,
   SymbolRecord,
   TestRecord,
@@ -14,7 +15,12 @@ import type { LoadedConfig } from '../config/load.js';
 import type { SurfaceDiff, SurfaceEntry } from '../surface/types.js';
 import { nexusError } from '../errors.js';
 import { splitSpecifier } from '../graph/cross-root.js';
-import { prepareContext, selectScope, type QueryOptions } from '../query/service.js';
+import {
+  noResultEvidence,
+  prepareContext,
+  selectScope,
+  type QueryOptions,
+} from '../query/service.js';
 import { selectSymbolMatch } from '../query/symbol-select.js';
 import { databasePath, manifestPath, readManifest } from '../store/manifest.js';
 import {
@@ -114,6 +120,8 @@ export interface RootImpactReport {
     affected: SurfaceEntry[];
     diffLevel: 'breaking' | 'additive' | 'internal' | 'ambiguous' | 'none' | 'not-available';
     basis: 'current-vs-baseline' | 'not-available';
+    /** False when surface.json is missing/stale; the diff is then unknown (ANX-D10). */
+    available: boolean;
     diff: SurfaceDiff | null;
   };
   components: {
@@ -137,6 +145,8 @@ export interface RootImpactReport {
   buildFingerprint: string | null;
   coverage: Coverage;
   notes: string[];
+  /** True when the dependency scan hit the storage cap (ANX-D13). */
+  dependenciesTruncated: boolean;
 }
 
 export interface ImpactResult {
@@ -154,18 +164,43 @@ export interface ImpactResult {
 const MAX_ITEMS = 2000;
 const MAX_DEPTH = 10;
 const STYLE_EXTENSIONS = new Set(['.css', '.scss', '.less']);
+const DEPENDENCY_READ_LIMIT = 20000;
+
+interface BoundedDependencies {
+  records: DependencyRecord[];
+  truncated: boolean;
+}
+
+/**
+ * Read dependencies through the SQL prefix filter instead of scanning the
+ * whole 20k-capped table and filtering in memory (ANX-D13). When the storage
+ * cap is reached the caller must declare truncation; it is never silent.
+ */
+function readDependenciesBounded(
+  store: ReadStore,
+  filter: { sourcePrefix?: string; targetPrefix?: string },
+): BoundedDependencies {
+  const records = readDependencies(store, { ...filter, limit: DEPENDENCY_READ_LIMIT });
+  return { records, truncated: records.length >= DEPENDENCY_READ_LIMIT };
+}
 
 function isStylePath(filePath: string): boolean {
   return STYLE_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
 
-function resolveSymbol(store: ReadStore, identifier: string): SymbolRecord {
+function resolveSymbol(
+  store: ReadStore,
+  identifier: string,
+  roots: readonly RootStatus[],
+): SymbolRecord {
+  const evidence = noResultEvidence(roots);
   if (identifier.startsWith('s_')) {
     const symbol = readSymbolById(store, identifier);
     if (symbol === null) {
       throw nexusError('E05', 'symbol does not exist', {
-        reason: `symbolId ${identifier} is not present in this index`,
+        reason: `symbolId ${identifier} is not present in this index: ${evidence.reason}`,
         suggestion: 'Run `nex search <name>` or rebuild the index.',
+        evidence,
       });
     }
     return symbol;
@@ -173,8 +208,12 @@ function resolveSymbol(store: ReadStore, identifier: string): SymbolRecord {
   const matches = findSymbolsByName(store, identifier);
   if (matches.length === 0) {
     throw nexusError('E05', 'symbol does not exist', {
-      reason: `no symbol named ${identifier} in the covered files`,
-      suggestion: 'Run `nex search <name>` to check spelling.',
+      reason: `no symbol named ${identifier}: ${evidence.reason}`,
+      suggestion:
+        evidence.reasonCode === 'not-found'
+          ? 'Run `nex search <name>` to check spelling.'
+          : `Run \`nex search <name>\` and check ignore/coverage settings; this is ${evidence.reasonCode}, not a confirmed absence.`,
+      evidence,
     });
   }
   const selected = selectSymbolMatch(matches);
@@ -224,13 +263,15 @@ function fileTarget(rootId: string, filePath: string, kind: ImpactTargetKind): I
 function resolveTarget(
   store: ReadStore,
   projectRoot: string,
-  rootId: string,
+  root: RootStatus,
   options: ImpactOptions,
   strict: boolean,
 ): ImpactTarget | null {
+  const rootId = root.rootId;
+  const noResult = noResultEvidence([root]);
   if (options.symbol !== undefined && options.symbol !== null && options.symbol !== '') {
     try {
-      return symbolTarget(rootId, resolveSymbol(store, options.symbol));
+      return symbolTarget(rootId, resolveSymbol(store, options.symbol, [root]));
     } catch (error) {
       if (strict) throw error;
       return null;
@@ -270,6 +311,7 @@ function resolveTarget(
                 .join(' and ')}; check the root set or pass a project-root-relative path.`
             : 'Check the root set or pass the path relative to the project root.',
         evidence: {
+          ...noResult,
           rootId,
           covered: false,
           candidates: candidates.map((candidate) => ({
@@ -285,14 +327,14 @@ function resolveTarget(
     return fileTarget(rootId, coveredCandidate.path, 'file');
   }
   try {
-    return symbolTarget(rootId, resolveSymbol(store, raw));
+    return symbolTarget(rootId, resolveSymbol(store, raw, [root]));
   } catch (error) {
     if (error instanceof Error && 'code' in error && String(error.code) === 'E04') throw error;
     if (strict) {
       throw nexusError('E05', 'impact target does not exist', {
-        reason: `${raw} is neither a covered file nor a symbol in this root`,
+        reason: `${raw} is neither a covered file nor a symbol in this root: ${noResult.reason}`,
         suggestion: 'Pass a project-relative file path or a symbol name; use `nex search` first.',
-        evidence: { rootId, covered: false },
+        evidence: { ...noResult, rootId, covered: false },
       });
     }
     return null;
@@ -394,6 +436,8 @@ interface RootContext {
   base: string | null;
   /** Consumers of this root's package living in sibling roots (docs/10 §10.1). */
   crossRootConsumers: CrossRootConsumerGroup[] | null;
+  /** True when cross-root dependency scanning hit the storage cap (ANX-D13). */
+  dependencyScanTruncated: boolean;
 }
 
 /**
@@ -412,20 +456,23 @@ interface CrossRootConsumerGroup {
 function collectCrossRootConsumers(
   projectRoot: string,
   roots: readonly RootStatus[],
-): Map<string, CrossRootConsumerGroup[]> {
+): { consumers: Map<string, CrossRootConsumerGroup[]>; truncated: boolean } {
   const byPackage = new Map<string, RootStatus>();
   for (const root of roots) {
     if (root.packageName === null) continue;
     if (!byPackage.has(root.packageName)) byPackage.set(root.packageName, root);
   }
   const consumers = new Map<string, CrossRootConsumerGroup[]>();
-  if (byPackage.size === 0) return consumers;
+  let truncated = false;
+  if (byPackage.size === 0) return { consumers, truncated };
   for (const consumerRoot of roots) {
     const store = openReadStore(databasePath(projectRoot, consumerRoot.rootId));
     if (store === null) continue;
     try {
       const groups = new Map<string, { all: Set<string>; unresolved: Set<string> }>();
-      for (const dependency of readDependencies(store, { limit: 20000 })) {
+      const read = readDependenciesBounded(store, {});
+      if (read.truncated) truncated = true;
+      for (const dependency of read.records) {
         if (dependency.specifier === null) continue;
         const split = splitSpecifier(dependency.specifier);
         if (split === null) continue;
@@ -455,7 +502,7 @@ function collectCrossRootConsumers(
       store.db.close();
     }
   }
-  return consumers;
+  return { consumers, truncated };
 }
 
 type DependencyLike = {
@@ -486,14 +533,21 @@ function analyzeRootImpact(
   const visitedFiles = new Set<string>(targetPath === null ? [] : [targetPath]);
   const visitedSymbols = new Set<string>(targetSymbol === null ? [] : [targetSymbol.symbolId]);
   const styleDependents: StyleDependent[] = [];
+  let dependencyScanTruncated = context.dependencyScanTruncated;
   const targetDependencies =
     targetPath === null
       ? []
-      : readDependencies(store, { limit: 20000 }).filter(
-          (dependency) =>
-            dependency.targetFile === targetPath ||
-            (dependency.targetFile ?? '').startsWith(`${targetPath}/`),
-        );
+      : (() => {
+          // Filter in SQL by target prefix instead of scanning 20k edges and
+          // filtering in memory (ANX-D13).
+          const read = readDependenciesBounded(store, { targetPrefix: targetPath });
+          if (read.truncated) dependencyScanTruncated = true;
+          return read.records.filter(
+            (dependency) =>
+              dependency.targetFile === targetPath ||
+              (dependency.targetFile ?? '').startsWith(`${targetPath}/`),
+          );
+        })();
 
   const addDirectFile = (dependency: DependencyLike, reason: string): void => {
     const file = dependency.sourceFile;
@@ -659,7 +713,9 @@ function analyzeRootImpact(
       break;
     }
     if (entry.type === 'file') {
-      const reverse = readDependencies(store, { limit: 20000 }).filter(
+      const reverseRead = readDependenciesBounded(store, { targetPrefix: entry.key });
+      if (reverseRead.truncated) dependencyScanTruncated = true;
+      const reverse = reverseRead.records.filter(
         (dependency) => dependency.targetFile === entry.key,
       );
       for (const dependency of reverse) {
@@ -780,9 +836,8 @@ function analyzeRootImpact(
 
   // Surface: entries whose symbol is affected (directly or through a file).
   const surfaceRead = readSurface(context.projectRoot, root.rootId);
-  const surfaceLookup = buildSurfaceLookup(
-    surfaceRead.surface !== null && surfaceRead.matchesManifest ? surfaceRead.surface : null,
-  );
+  const surfaceAvailable = surfaceRead.surface !== null && surfaceRead.matchesManifest;
+  const surfaceLookup = buildSurfaceLookup(surfaceAvailable ? surfaceRead.surface : null);
   const affectedSymbolPaths = new Map<string, string>();
   for (const symbol of symbolsInFile) affectedSymbolPaths.set(symbol.symbolId, symbol.path);
   for (const item of allItems) {
@@ -793,8 +848,8 @@ function analyzeRootImpact(
       affectedSymbolPaths.set(item.symbolId, item.path);
   }
   const surfaceEntries = new Set<SurfaceEntry>();
-  if (surfaceRead.surface !== null && surfaceRead.matchesManifest) {
-    for (const entry of surfaceRead.surface.entries) {
+  if (surfaceAvailable) {
+    for (const entry of surfaceRead.surface?.entries ?? []) {
       const entryPath = affectedSymbolPaths.get(entry.symbolId);
       if (
         affectedSymbolIds.has(entry.symbolId) ||
@@ -806,7 +861,7 @@ function analyzeRootImpact(
   }
   let surfaceDiff: SurfaceDiff | null = null;
   let diffLevel: RootImpactReport['surface']['diffLevel'] = 'not-available';
-  if (surfaceRead.surface !== null && surfaceRead.matchesManifest) {
+  if (surfaceAvailable) {
     try {
       const diff = diffCurrentSurface({
         projectRoot: context.projectRoot,
@@ -953,6 +1008,38 @@ function analyzeRootImpact(
       sourceQuery: 'nex deps --reverse',
     });
   }
+  if (!surfaceAvailable) {
+    // ANX-D10: never turn "Surface data unavailable" into "no Surface hit".
+    blindSpots.push({
+      category: 'code',
+      missReason: 'surface-unavailable',
+      affectedFiles: affectedFiles.size,
+      potentiallyAffectedSymbols: impactFanout,
+      estimateMethod:
+        'surface.json is missing or does not match the manifest; Surface membership of the affected set is unknown, so no-hit is not claimed',
+      manualCheckHint: 'nex build  # regenerate surface.json, then re-run impact',
+      sample: [],
+      sourceQuery: 'nex status',
+    });
+    notes.push(
+      'surface evidence unavailable: Surface membership is unknown; risk is not downgraded and no Surface hit is claimed',
+    );
+  }
+  if (dependencyScanTruncated) {
+    blindSpots.push({
+      category: 'coverage',
+      missReason: 'dependency-scan-truncated',
+      affectedFiles: affectedFiles.size,
+      potentiallyAffectedSymbols: impactFanout,
+      estimateMethod: `dependency scan hit the ${DEPENDENCY_READ_LIMIT}-edge storage cap; consumers outside the scanned prefix are not part of the affected set`,
+      manualCheckHint: 'nex deps <target> --reverse  # inspect a specific target directly',
+      sample: [],
+      sourceQuery: 'nex deps --reverse',
+    });
+    notes.push(
+      `dependency scan was truncated at ${DEPENDENCY_READ_LIMIT} edges; the consumer set may be incomplete (dependenciesTruncated=true)`,
+    );
+  }
 
   const reasons: ImpactRiskReason[] = [];
   let level: ImpactRisk['level'] = 'Low';
@@ -965,6 +1052,23 @@ function analyzeRootImpact(
     reasons.push({
       rule: 'surface-hit',
       detail: `${surfaceEntries.size} public Surface entr${surfaceEntries.size === 1 ? 'y is' : 'ies are'} in the affected set`,
+    });
+  }
+  if (!surfaceAvailable) {
+    // ANX-D10: the previous behavior let a missing surface.json silently drop
+    // High to Medium; keeping at least High is the conservative reading.
+    raise('High');
+    reasons.push({
+      rule: 'surface-unavailable',
+      detail:
+        'Surface evidence is unavailable (surface.json missing or stale); a "no Surface hit" conclusion cannot be drawn, so the risk is not downgraded',
+    });
+  }
+  if (dependencyScanTruncated) {
+    raise('High');
+    reasons.push({
+      rule: 'dependency-scan-truncated',
+      detail: `dependency scanning hit the ${DEPENDENCY_READ_LIMIT}-edge storage cap; some consumers may be missing from the affected set`,
     });
   }
   if (diffLevel === 'breaking') {
@@ -1073,6 +1177,7 @@ function analyzeRootImpact(
       affected: [...surfaceEntries].sort((left, right) => left.name.localeCompare(right.name)),
       diffLevel,
       basis: diffLevel === 'not-available' ? 'not-available' : 'current-vs-baseline',
+      available: surfaceAvailable,
       diff: surfaceDiff,
     },
     components: { affected: [...components.values()].sort((a, b) => a.name.localeCompare(b.name)) },
@@ -1099,7 +1204,7 @@ function analyzeRootImpact(
       certain: counts.certain,
       heuristic: counts.heuristic,
       dynamicUnresolved: counts.dynamicUnresolved,
-      partial: root.staleness === 'fresh' ? 0 : countTotal,
+      partial: root.staleness === 'fresh' && !dependencyScanTruncated ? 0 : countTotal,
     },
     impactFanout,
     risk: { level, reasons },
@@ -1107,6 +1212,7 @@ function analyzeRootImpact(
     buildFingerprint: root.buildFingerprint,
     coverage: toCoverage(root),
     notes,
+    dependenciesTruncated: dependencyScanTruncated,
   };
 }
 
@@ -1124,7 +1230,12 @@ export async function analyzeImpact(options: ImpactOptions): Promise<ImpactResul
   const reports: RootImpactReport[] = [];
   const notes: string[] = [];
   const strict = selection.roots.length === 1;
-  const crossRootConsumers = collectCrossRootConsumers(options.projectRoot, context.roots);
+  const crossRootScan = collectCrossRootConsumers(options.projectRoot, context.roots);
+  if (crossRootScan.truncated) {
+    notes.push(
+      `cross-root consumer scan hit the ${DEPENDENCY_READ_LIMIT}-edge storage cap; package-boundary consumers may be incomplete (truncated=true)`,
+    );
+  }
   for (const root of selection.roots) {
     const store = openReadStore(databasePath(options.projectRoot, root.rootId));
     if (store === null) {
@@ -1139,7 +1250,7 @@ export async function analyzeImpact(options: ImpactOptions): Promise<ImpactResul
       continue;
     }
     try {
-      const target = resolveTarget(store, options.projectRoot, root.rootId, options, strict);
+      const target = resolveTarget(store, options.projectRoot, root, options, strict);
       if (target === null) {
         notes.push(`root ${root.rootId}: target is not present`);
         continue;
@@ -1150,7 +1261,8 @@ export async function analyzeImpact(options: ImpactOptions): Promise<ImpactResul
           includeTemplate: options.includeTemplate !== false,
           projectRoot: options.projectRoot,
           base: options.base ?? null,
-          crossRootConsumers: crossRootConsumers.get(root.rootId) ?? null,
+          crossRootConsumers: crossRootScan.consumers.get(root.rootId) ?? null,
+          dependencyScanTruncated: crossRootScan.truncated,
         }),
       );
     } finally {
@@ -1158,10 +1270,11 @@ export async function analyzeImpact(options: ImpactOptions): Promise<ImpactResul
     }
   }
   if (reports.length === 0) {
+    const evidence = noResultEvidence(selection.roots);
     throw nexusError('E05', 'impact target does not exist', {
-      reason: `target ${options.symbol ?? options.target} is not present in the selected roots`,
+      reason: `target ${options.symbol ?? options.target} is not present in the selected roots: ${evidence.reason}`,
       suggestion: 'Pass a project-relative file path or a symbol name; use `nex search` first.',
-      evidence: { roots: selection.roots.map((root) => root.rootId) },
+      evidence,
     });
   }
   const nestedNote =
@@ -1243,6 +1356,7 @@ export function impactData(result: ImpactResult): Record<string, unknown> {
           ],
           diffLevel,
           basis: first.surface.basis,
+          available: result.reports.every((report) => report.surface.available),
           diff: null,
         };
   const counts = result.reports.reduce(
@@ -1261,6 +1375,34 @@ export function impactData(result: ImpactResult): Record<string, unknown> {
     (worst, report) => (order[report.risk.level] > order[worst.level] ? report.risk : worst),
     first.risk,
   );
+  // D19: merge documentation hits from every root report instead of keeping
+  // only reports[0], consistent with direct/indirect/tests/blindSpots.
+  const docs = (() => {
+    const related = new Map<string, (typeof first.docs.related)[number]>();
+    let searchedFiles = 0;
+    let truncated = false;
+    for (const report of result.reports) {
+      searchedFiles += report.docs.searchedFiles;
+      truncated = truncated || report.docs.truncated;
+      for (const match of report.docs.related) {
+        related.set(`${match.path}\u0000${String(match.line)}`, match);
+      }
+    }
+    return {
+      related: [...related.values()],
+      searchedFiles,
+      truncated,
+      note:
+        result.reports.length === 1
+          ? first.docs.note
+          : `merged documentation matches from ${result.reports.length} root(s): ${searchedFiles} markdown file(s) searched`,
+    };
+  })();
+  // D10: per-root notes (e.g. "surface.json is unavailable") must reach the CLI
+  // and JSON contract; the old code dropped them by returning result.notes only.
+  const sharedNotes = [
+    ...new Set([...result.notes, ...result.reports.flatMap((report) => report.notes)]),
+  ];
   return {
     command: 'impact',
     scope: result.scope,
@@ -1284,7 +1426,7 @@ export function impactData(result: ImpactResult): Record<string, unknown> {
         ...new Set(result.reports.flatMap((report) => report.tests.suggestedCommands)),
       ],
     },
-    docs: first.docs,
+    docs,
     architecture: {
       violations: result.reports.flatMap((report) => report.architecture.violations),
       modules: [...new Set(result.reports.flatMap((report) => report.architecture.modules))],
@@ -1308,12 +1450,13 @@ export function impactData(result: ImpactResult): Record<string, unknown> {
     budget: result.budget,
     truncated:
       result.reports.some((report) => report.indirect.truncated) ||
-      result.reports.some((report) => report.docs.truncated),
+      result.reports.some((report) => report.docs.truncated) ||
+      result.reports.some((report) => report.dependenciesTruncated),
     nextCursor:
       result.reports.find((report) => report.indirect.nextCursor !== null)?.indirect.nextCursor ??
       null,
     warnings: result.warnings,
-    notes: result.notes,
+    notes: sharedNotes,
     byRoot:
       result.reports.length > 1
         ? result.reports.map((report) => ({

@@ -3,6 +3,7 @@ import path from 'node:path';
 import ts from 'typescript';
 
 import { nexusError } from '../errors.js';
+import { toPosix } from '../util/paths.js';
 
 export interface TsconfigResult {
   ok: boolean;
@@ -17,20 +18,62 @@ function diagnosticText(diagnostic: ts.Diagnostic): string {
   return ts.flattenDiagnosticMessageText(diagnostic.messageText, ' ');
 }
 
+function exists(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve the tsconfig a caller asked for (ANX-A15).
+ *
+ * The documented contract is `relativePath` **relative to the root**: the
+ * primary interpretation is `path.resolve(rootPath, relativePath)`, so
+ * `readTsconfig(root, 'tsconfig.alt.json')` actually reads that file.
+ *
+ * Backward compatibility: build/status code passes
+ * `RootCandidate.tsconfigRelativePath`, which is *project*-relative (for a
+ * nested root it looks like `packages/ui/tsconfig.json`) while `rootPath` is the
+ * absolute root. If the root-relative interpretation does not exist and the
+ * requested basename is the conventional `tsconfig.json`, the root's own
+ * `tsconfig.json` is the intended file; that legacy fallback is the only
+ * accepted ambiguity. A non-conventional name never falls back, so a missing
+ * `tsconfig.alt.json` is reported instead of silently reading `tsconfig.json`.
+ */
+export function resolveTsconfigPath(rootPath: string, relativePath: string): string {
+  const rootAbs = path.resolve(rootPath);
+  const requested = relativePath.trim() === '' ? 'tsconfig.json' : relativePath;
+  const direct = path.isAbsolute(requested)
+    ? path.normalize(requested)
+    : path.resolve(rootAbs, requested);
+  if (exists(direct)) return direct;
+  if (path.basename(requested) === 'tsconfig.json') {
+    const legacy = path.resolve(rootAbs, 'tsconfig.json');
+    if (exists(legacy)) return legacy;
+  }
+  return direct;
+}
+
 /**
  * Parses (never executes) a tsconfig. Returning `ok: false` lets the caller
  * enter the documented `syntax-only` degradation (E03) instead of pretending
  * semantic results exist.
  */
 export function readTsconfig(rootPath: string, relativePath: string): TsconfigResult {
-  const tsconfigPath = path.join(rootPath, 'tsconfig.json');
-  if (!fs.existsSync(tsconfigPath)) {
+  const rootAbs = path.resolve(rootPath);
+  const tsconfigPath = resolveTsconfigPath(rootAbs, relativePath);
+  const relative = toPosix(
+    path.isAbsolute(relativePath) ? path.relative(rootAbs, relativePath) : relativePath,
+  );
+  if (!exists(tsconfigPath)) {
     return {
       ok: false,
       tsconfigPath,
-      relativePath,
+      relativePath: relative,
       fileNames: [],
-      errors: ['tsconfig.json not found'],
+      errors: [`tsconfig not found: ${relative || 'tsconfig.json'}`],
       options: null,
     };
   }
@@ -41,7 +84,7 @@ export function readTsconfig(rootPath: string, relativePath: string): TsconfigRe
     return {
       ok: false,
       tsconfigPath,
-      relativePath,
+      relativePath: relative,
       fileNames: [],
       errors: [error instanceof Error ? error.message : String(error)],
       options: null,
@@ -51,7 +94,7 @@ export function readTsconfig(rootPath: string, relativePath: string): TsconfigRe
     return {
       ok: false,
       tsconfigPath,
-      relativePath,
+      relativePath: relative,
       fileNames: [],
       errors: [diagnosticText(read.error)],
       options: null,
@@ -60,7 +103,7 @@ export function readTsconfig(rootPath: string, relativePath: string): TsconfigRe
   const parsed = ts.parseJsonConfigFileContent(
     read.config,
     ts.sys,
-    rootPath,
+    path.dirname(tsconfigPath),
     undefined,
     tsconfigPath,
   );
@@ -70,7 +113,7 @@ export function readTsconfig(rootPath: string, relativePath: string): TsconfigRe
   return {
     ok: usable,
     tsconfigPath,
-    relativePath,
+    relativePath: relative,
     fileNames,
     errors,
     options: usable ? parsed.options : null,

@@ -497,16 +497,21 @@ export async function statusReport(options: StatusOptions): Promise<StatusReport
     const dbMissing = !fs.existsSync(dbPath);
     let dbMismatch = false;
     let dbCorrupt = false;
+    let dbEmpty = false;
     if (!dbMissing) {
       let db;
       try {
         db = openDatabase(dbPath, { readOnly: true });
         try {
           const committed = latestCommittedBuild(db);
-          if (
-            committed !== null &&
-            (committed.buildId !== manifest.buildId ||
-              committed.fingerprint !== manifest.buildFingerprint)
+          if (committed === null) {
+            // ANX-E02: a present but empty index.db (0 bytes / truncated) has no
+            // committed build; reporting ready/fresh would make queries fail
+            // with "not found" while status claims the index is healthy.
+            dbEmpty = true;
+          } else if (
+            committed.buildId !== manifest.buildId ||
+            committed.fingerprint !== manifest.buildFingerprint
           ) {
             dbMismatch = true;
           }
@@ -520,11 +525,14 @@ export async function statusReport(options: StatusOptions): Promise<StatusReport
     if (dbMismatch) {
       freshness = { staleness: 'stale', reasons: [...freshness.reasons, 'db-manifest-mismatch'] };
     }
+    if (dbEmpty) {
+      freshness = { staleness: 'failed', reasons: [...freshness.reasons, 'db-empty'] };
+    }
     if (dbCorrupt) {
       freshness = { staleness: 'failed', reasons: [...freshness.reasons, 'database-unreadable'] };
     }
     const state: RootStatus['state'] =
-      freshness.staleness === 'failed' || dbMissing
+      freshness.staleness === 'failed' || dbMissing || dbEmpty
         ? 'failed'
         : freshness.staleness === 'fresh'
           ? 'ready'
@@ -538,7 +546,7 @@ export async function statusReport(options: StatusOptions): Promise<StatusReport
       rootPath: manifest.rootPath,
       packageName: manifest.packageName,
       state,
-      staleness: dbMissing ? 'failed' : freshness.staleness,
+      staleness: dbMissing || dbEmpty ? 'failed' : freshness.staleness,
       files: manifest.counts?.files ?? 0,
       symbols: manifest.counts?.symbols ?? 0,
       references: manifest.counts?.references ?? 0,
@@ -565,14 +573,22 @@ export async function statusReport(options: StatusOptions): Promise<StatusReport
       vue: manifest.vue ?? null,
       staleReason: dbMissing
         ? ['index.db missing']
-        : dbCorrupt
-          ? [...freshness.reasons, 'database-unreadable']
-          : freshness.reasons,
+        : dbEmpty
+          ? [...freshness.reasons, 'db-empty']
+          : dbCorrupt
+            ? [...freshness.reasons, 'database-unreadable']
+            : freshness.reasons,
       lastSuccessAt: manifest.lastSuccessAt ?? null,
       lastFailureAt: manifest.lastFailureAt ?? null,
       lastFailureCode: manifest.lastFailureCode ?? null,
       lastIntegrityCheck: manifest.lastIntegrityCheck ?? null,
-      error: dbMissing ? 'index.db missing' : dbCorrupt ? 'database unreadable' : null,
+      error: dbMissing
+        ? 'index.db missing'
+        : dbEmpty
+          ? 'index.db has no committed build'
+          : dbCorrupt
+            ? 'database unreadable'
+            : null,
     });
   }
 

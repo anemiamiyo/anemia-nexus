@@ -11,6 +11,7 @@ import { sha256Hex } from '../util/hash.js';
 import { stableStringify } from '../util/stable-json.js';
 
 const MAX_OUTPUT_BYTES = 1024 * 1024;
+const MAX_SUMMARY_CHARS = 4000;
 
 export interface TrustEntry {
   id: string;
@@ -208,10 +209,15 @@ function spawnSpec(projectRoot: string, command: CommandConfig): { file: string;
   return { file: resolved, args: [...command.args] };
 }
 
-function truncateOutput(value: string): { summary: string; bytes: number } {
+function truncateOutput(value: string): { summary: string; bytes: number; truncated: boolean } {
   const bytes = Buffer.byteLength(value, 'utf8');
-  if (bytes <= MAX_OUTPUT_BYTES) return { summary: value.slice(0, 4000), bytes };
-  return { summary: value.slice(0, 4000), bytes };
+  // The report keeps the true byte count; the human-readable summary is capped
+  // and the cap must be observable (ANX-D15, docs/15.2).
+  return {
+    summary: value.slice(0, MAX_SUMMARY_CHARS),
+    bytes,
+    truncated: value.length > MAX_SUMMARY_CHARS,
+  };
 }
 
 function runOne(
@@ -240,10 +246,11 @@ function runOne(
           ('killed' in error || 'signal' in error) &&
           (error as { killed?: boolean }).killed === true;
         const message = error instanceof Error ? error.message : null;
-        const truncated =
+        const bufferTruncated =
           message !== null && /maxBuffer|ERR_CHILD_PROCESS_STDIO_MAXBUFFER/i.test(message);
         const out = truncateOutput(stdout ?? '');
         const err = truncateOutput(stderr ?? '');
+        const truncated = bufferTruncated || out.truncated || err.truncated;
         resolve({
           id: command.id,
           cmd: command.cmd,

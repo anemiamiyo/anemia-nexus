@@ -7,6 +7,7 @@ import type { LoadedConfig } from '../config/load.js';
 import { resolveRootConfig, type EffectiveRootConfig } from '../config/merge.js';
 import { nexusError, mapUnknownError } from '../errors.js';
 import { isInside, relativePosix } from '../util/paths.js';
+import { stableStringify } from '../util/stable-json.js';
 import { discoverRoots, type RootCandidate } from '../discovery/roots.js';
 import { IgnoreMatcher } from '../discovery/ignore.js';
 import {
@@ -74,6 +75,7 @@ import {
 import { recoverWorkspace } from '../store/recovery.js';
 import {
   buildWorkspaceSnapshot,
+  readWorkspace,
   reconcileWorkspace,
   writeWorkspaceAtomic,
 } from '../store/workspace.js';
@@ -261,7 +263,7 @@ export interface BuildOptions {
 /**
  * Result of the experimental narrow file fast path for one root build. It is
  * reported as a progress/log line only: no manifest field is added by it
- * (docs/phase-09-file-fastpath-report.md).
+ * (docs/24-implementation-status.md §24.4).
  */
 export interface FastPathSummary {
   status: 'disabled' | 'applied' | 'fallback';
@@ -316,6 +318,7 @@ function memorySampler(): { stop: () => number } {
   };
 }
 
+/** Delete the whole `.nexus/tmp` tree. Only explicit repair may use this. */
 export function clearTmp(projectRoot: string): void {
   const tmp = path.join(projectRoot, '.nexus', 'tmp');
   try {
@@ -323,6 +326,79 @@ export function clearTmp(projectRoot: string): void {
   } catch {
     // tmp is disposable; doctor reports leftovers
   }
+}
+
+/**
+ * ANX-C08: atomic writers leave `<file>.<pid>.tmp` next to the target when the
+ * process is killed mid-write. `manifest.json`/`surface.json`/`workspace.json`
+ * are all safe to regenerate, so stale temp files are removed at build start.
+ * Fresh files are left alone: another live process may be writing them.
+ */
+export function pruneStaleAtomicTempFiles(
+  projectRoot: string,
+  maxAgeMs = 60 * 60 * 1000,
+): string[] {
+  const root = path.join(projectRoot, '.nexus');
+  const removed: string[] = [];
+  const now = Date.now();
+  const visit = (directory: string, depth: number): void => {
+    if (depth > 3) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(directory, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const target = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === 'cache' || entry.name === 'tmp') continue;
+        visit(target, depth + 1);
+        continue;
+      }
+      if (!entry.name.endsWith('.tmp')) continue;
+      try {
+        if (now - fs.statSync(target).mtimeMs < maxAgeMs) continue;
+        fs.rmSync(target, { force: true });
+        removed.push(path.relative(projectRoot, target));
+      } catch {
+        // best effort
+      }
+    }
+  };
+  visit(root, 0);
+  return removed;
+}
+
+/**
+ * ANX-C09/B07: remove only *stale* temp tokens before a build. A concurrent
+ * build (another process) may have live token directories in `.nexus/tmp`;
+ * wiping the whole tree at startup or shutdown deleted another writer's files.
+ * Every build removes its own token directory in its `finally` block, so a
+ * leftover older than `maxAgeMs` can only belong to a killed process.
+ */
+export function pruneStaleTmp(projectRoot: string, maxAgeMs = 60 * 60 * 1000): string[] {
+  const tmp = path.join(projectRoot, '.nexus', 'tmp');
+  const removed: string[] = [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(tmp, { withFileTypes: true });
+  } catch {
+    return removed;
+  }
+  const now = Date.now();
+  for (const entry of entries) {
+    const target = path.join(tmp, entry.name);
+    try {
+      const stats = fs.statSync(target);
+      if (now - stats.mtimeMs < maxAgeMs) continue;
+      fs.rmSync(target, { recursive: true, force: true });
+      removed.push(entry.name);
+    } catch {
+      // best effort: another process may be racing the same stale token
+    }
+  }
+  return removed;
 }
 
 function normalizeScipPaths(index: ScipIndexData, rootPath: string): ScipIndexData {
@@ -352,7 +428,20 @@ function sourceFileMap(
 }
 
 function toPreviousIdentities(
-  rows: Map<string, { symbolId: string; confidence: string; evidence: string[] }>,
+  rows: Map<
+    string,
+    {
+      symbolId: string;
+      confidence: string;
+      evidence: string[];
+      path?: string;
+      kind?: string;
+      nameChain?: string;
+      signature?: string;
+      visibility?: string;
+      exportKind?: string;
+    }
+  >,
 ): Map<string, PreviousIdentity> {
   const map = new Map<string, PreviousIdentity>();
   for (const [key, row] of rows) {
@@ -364,6 +453,12 @@ function toPreviousIdentities(
           ? row.confidence
           : 'high',
       evidence: row.evidence,
+      path: row.path ?? '',
+      kind: row.kind ?? '',
+      nameChain: row.nameChain ?? '',
+      signature: row.signature ?? '',
+      visibility: row.visibility ?? '',
+      exportKind: row.exportKind ?? '',
     });
   }
   return map;
@@ -1333,7 +1428,7 @@ async function buildRoot(input: {
       fastPathEnabled,
     );
     if (analysis.fastPath !== null) {
-      // Structured log only (docs/20-prohibitions.md 20.6 / phase-09 report):
+      // Structured log only (docs/20-prohibitions.md 20.6 / docs/24 §24.4):
       // no manifest field is added, and nothing is printed when the internal
       // flag is off.
       const summary = analysis.fastPath;
@@ -1809,9 +1904,45 @@ export async function buildWorkspace(options: BuildOptions): Promise<BuildResult
   const projectRoot = path.resolve(options.projectRoot);
   const mode = options.mode ?? 'build';
 
+  // ANX-C09/B07: clear only stale temp tokens; concurrent writers keep theirs.
+  pruneStaleTmp(projectRoot);
+  // ANX-C08: remove orphan atomic-write temp files left by a killed process.
+  pruneStaleAtomicTempFiles(projectRoot);
+
   // 12.3.3: recovery runs before any scan/write, and before queries (the query
   // layer calls the same function).
   const recovery = recoverWorkspace(projectRoot);
+  // ANX-C04: a corrupt/unreadable index must stop the build instead of being
+  // silently rebuilt on top of an unusable database (docs/12 12.3.3/12.4).
+  const corrupt = recovery.roots.filter((root) => root.outcome === 'corrupt');
+  if (corrupt.length > 0) {
+    throw nexusError('E07', 'index database is corrupt', {
+      reason: `${corrupt.map((root) => root.rootId).join(', ')} failed integrity/schema checks`,
+      suggestion: 'Run `nex doctor --repair` to delete and rebuild the affected root index.',
+      evidence: { roots: corrupt.map((root) => root.rootId) },
+    });
+  }
+  const invalid = recovery.roots.filter((root) => root.outcome === 'invalid');
+  if (invalid.length > 0) {
+    throw nexusError('E19', 'index state is unrecoverable', {
+      reason: `${invalid.map((root) => root.rootId).join(', ')} has no resolvable committed build`,
+      suggestion: 'Run `nex doctor --repair` to rebuild the affected root index.',
+      evidence: { roots: invalid.map((root) => root.rootId) },
+    });
+  }
+  const retryable = recovery.roots.filter((root) => root.outcome === 'retryable');
+  if (retryable.length > 0) {
+    const first = retryable[0] as (typeof retryable)[number];
+    const code =
+      first.errorCode === 'E08' || first.errorCode === 'E22' || first.errorCode === 'E10'
+        ? first.errorCode
+        : 'E22';
+    throw nexusError(code, 'index recovery is temporarily blocked', {
+      reason: `${retryable.map((root) => `${root.rootId}:${root.errorCode ?? 'unknown'}`).join(', ')}`,
+      suggestion: 'Retry once the current writer finishes; no repair was attempted.',
+      evidence: { roots: retryable.map((root) => root.rootId) },
+    });
+  }
 
   const selected = config.workspaces.roots.length > 0 ? config.workspaces.roots : undefined;
   const discovery = discoverRoots({
@@ -2523,15 +2654,30 @@ export async function buildWorkspace(options: BuildOptions): Promise<BuildResult
         readManifest(manifestPath(projectRoot, root.rootId)).manifest,
       ]),
     );
-    writeWorkspaceAtomic(projectRoot, {
-      ...buildWorkspaceSnapshot({
-        roots: discovery.roots,
-        effective: effectiveConfigs,
-        rootSetHash,
-        manifests: finalManifests,
-      }),
-      updatedAt: new Date().toISOString(),
+    const snapshot = buildWorkspaceSnapshot({
+      roots: discovery.roots,
+      effective: effectiveConfigs,
+      rootSetHash,
+      manifests: finalManifests,
     });
+    // ANX-F05: a no-op `update` must not rewrite `.nexus/workspace.json` (it is
+    // derived data). Only persist when the derived content actually changed;
+    // `updatedAt` alone is not a reason to touch the file.
+    const previous = readWorkspace(projectRoot).workspace;
+    const withoutTimestamp = (value: typeof snapshot): unknown => {
+      const rest: Record<string, unknown> = { ...value };
+      delete rest.updatedAt;
+      return rest;
+    };
+    const unchanged =
+      previous !== null &&
+      stableStringify(withoutTimestamp(previous)) === stableStringify(withoutTimestamp(snapshot));
+    if (!unchanged) {
+      writeWorkspaceAtomic(projectRoot, {
+        ...snapshot,
+        updatedAt: new Date().toISOString(),
+      });
+    }
     crashPoint('workspace-before-cleanup');
   }
 
@@ -2540,7 +2686,6 @@ export async function buildWorkspace(options: BuildOptions): Promise<BuildResult
     rootId: '',
     message: `${results.filter((result) => result.ok).length}/${results.length} roots ok in ${totalMs}ms, mode ${executionMode}, peak RSS ${finalPeakRssMB}MB${cycleBreaks > 0 ? `, ${cycleBreaks} cycle break(s)` : ''}`,
   });
-  clearTmp(projectRoot);
   return {
     roots: results,
     failedRoots: results.filter((result) => !result.ok).map((result) => result.rootId),

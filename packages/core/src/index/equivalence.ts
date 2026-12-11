@@ -49,6 +49,20 @@ export interface EquivalenceOptions {
   rootIds?: readonly string[];
   /** First N differences printed per field (default 20). */
   sampleLimit?: number;
+  /**
+   * Include the history-dependent `identityConfidence` column in the symbol
+   * comparison (default true).
+   *
+   * Migration evidence is defined relative to a previous build (docs/05
+   * 5.2.4), so a from-scratch twin with no identity history sees "first
+   * assignment" confidence while the incremental project sees the migration
+   * confidence for the very same deterministic symbolId. The deterministic
+   * identity comparison (symbolId/kind/name/signature/visibility) is always
+   * enforced; set this to false only when the full-build side deliberately has
+   * no identity history (clean-room reproducibility check). The same-history
+   * gate (`nex build --rebuild` over the same workspace) keeps it true.
+   */
+  compareIdentityMetadata?: boolean;
 }
 
 interface Rows {
@@ -89,24 +103,21 @@ function queryRows(
   }
 }
 
-function symbolsOf(dbPath: string): Rows | null {
+function symbolsOf(dbPath: string, compareIdentityMetadata: boolean): Rows | null {
   const read = readCommitted(dbPath);
   if (read === null) return null;
   try {
+    const separator = String.fromCharCode(1);
     const rows = queryRows(
       read.db,
       `select symbol_id as symbolId, name, kind, signature, visibility, identity_confidence as identityConfidence
        from symbols where build_id = ? order by symbol_id`,
       [read.buildId],
-      (row) =>
-        [
-          row.symbolId,
-          row.name,
-          row.kind,
-          row.signature,
-          row.visibility,
-          row.identityConfidence,
-        ].join('\u0001'),
+      (row) => {
+        const fields = [row.symbolId, row.name, row.kind, row.signature, row.visibility];
+        if (compareIdentityMetadata) fields.push(row.identityConfidence);
+        return fields.join(separator);
+      },
     );
     return { rows };
   } finally {
@@ -396,8 +407,10 @@ export function compareRoot(options: {
   fullProject: string;
   rootId: string;
   sampleLimit?: number;
+  compareIdentityMetadata?: boolean;
 }): FieldComparison[] {
   const sampleLimit = options.sampleLimit ?? 20;
+  const compareIdentityMetadata = options.compareIdentityMetadata ?? true;
   const leftManifest = readManifest(
     manifestPath(options.incrementalProject, options.rootId),
   ).manifest;
@@ -405,7 +418,14 @@ export function compareRoot(options: {
   const leftDb = databasePath(options.incrementalProject, options.rootId);
   const rightDb = databasePath(options.fullProject, options.rootId);
   const fields: FieldComparison[] = [];
-  fields.push(compareRows('symbols', symbolsOf(leftDb), symbolsOf(rightDb), sampleLimit));
+  fields.push(
+    compareRows(
+      'symbols',
+      symbolsOf(leftDb, compareIdentityMetadata),
+      symbolsOf(rightDb, compareIdentityMetadata),
+      sampleLimit,
+    ),
+  );
   fields.push(compareRows('identity', identityOf(leftDb), identityOf(rightDb), sampleLimit));
   fields.push(compareRows('references', referencesOf(leftDb), referencesOf(rightDb), sampleLimit));
   fields.push(
@@ -447,6 +467,7 @@ export function verifyIncrementalEquivalence(options: EquivalenceOptions): Equiv
         fullProject: options.fullProject,
         rootId,
         sampleLimit: options.sampleLimit,
+        compareIdentityMetadata: options.compareIdentityMetadata,
       }),
     );
   }

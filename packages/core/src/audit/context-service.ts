@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { nexusError } from '../errors.js';
+import { decodeOffsetCursor, encodeOffsetCursor } from '../query/cursor.js';
 import type { QueryOptions } from '../query/service.js';
 import { runPreflight } from './preflight.js';
 import type { ContextItem, TaskContextPacket } from './context.js';
@@ -23,37 +24,6 @@ const MAX_CONTEXT_LINES = 400;
 interface TaggedItem {
   layer: 'summary' | 'relations' | 'source';
   item: ContextItem;
-}
-
-function encodeCursor(offset: number): string {
-  return Buffer.from(JSON.stringify({ o: offset }), 'utf8').toString('base64url');
-}
-
-function decodeCursor(token: string | null | undefined): number {
-  if (token === null || token === undefined || token === '') return 0;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(Buffer.from(token, 'base64url').toString('utf8')) as unknown;
-  } catch {
-    throw nexusError('E00', 'invalid --cursor token', {
-      reason: 'cursor is not a valid base64url offset token',
-      suggestion: 'Use the nextCursor value returned by a previous context call.',
-    });
-  }
-  if (typeof parsed !== 'object' || parsed === null) {
-    throw nexusError('E00', 'invalid --cursor token', {
-      reason: 'cursor payload is not an object',
-      suggestion: 'Use the nextCursor value returned by a previous context call.',
-    });
-  }
-  const offset = (parsed as Record<string, unknown>).o;
-  if (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0) {
-    throw nexusError('E00', 'invalid --cursor offset', {
-      reason: `expected a non-negative integer, received ${JSON.stringify(offset)}`,
-      suggestion: 'Use the nextCursor value returned by a previous context call.',
-    });
-  }
-  return offset;
 }
 
 function readExcerpt(
@@ -158,7 +128,7 @@ export async function runContext(options: ContextOptions): Promise<TaskContextPa
     ...packet.layers.relations.map((item) => ({ layer: 'relations' as const, item })),
     ...packet.layers.source.map((item) => ({ layer: 'source' as const, item })),
   ];
-  const offset = decodeCursor(options.cursor ?? null);
+  const offset = decodeOffsetCursor(options.cursor ?? null, { command: 'context' });
   if (offset > tagged.length) {
     throw nexusError('E00', 'cursor offset is out of range', {
       reason: `offset ${offset} exceeds the ${tagged.length} available context items`,
@@ -181,7 +151,7 @@ export async function runContext(options: ContextOptions): Promise<TaskContextPa
   const truncated = remaining > 0 || packet.truncated;
   packet.layers = rebuilt;
   packet.truncated = truncated;
-  packet.nextCursor = remaining > 0 ? encodeCursor(offset + page.length) : null;
+  packet.nextCursor = remaining > 0 ? encodeOffsetCursor(offset + page.length) : null;
   packet.counts = {
     ...packet.counts,
     total,

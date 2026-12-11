@@ -18,7 +18,7 @@ import { cleanup, indexFixture, initProject, makeEmptyProject, makeProject } fro
 
 /**
  * Integration tests for the experimental narrow file fast path
- * (`NEXUS_FILE_FASTPATH=1`, docs/phase-09-file-fastpath-report.md).
+ * (`NEXUS_FILE_FASTPATH=1`, docs/24-implementation-status.md §24.4).
  *
  * The fast path is never trusted on its own: every scenario that applies it is
  * compared against a real full rebuild of the same sources with
@@ -105,8 +105,16 @@ async function fullReference(sourceDirectory: string, label: string): Promise<st
   return target;
 }
 
-function expectEquivalent(incrementalProject: string, fullProject: string): void {
-  const equivalence = verifyIncrementalEquivalence({ incrementalProject, fullProject });
+function expectEquivalent(
+  incrementalProject: string,
+  fullProject: string,
+  compareIdentityMetadata = true,
+): void {
+  const equivalence = verifyIncrementalEquivalence({
+    incrementalProject,
+    fullProject,
+    compareIdentityMetadata,
+  });
   expect(equivalence.fields.filter((field) => !field.equal)).toEqual([]);
   expect(equivalence.pass).toBe(true);
 }
@@ -122,7 +130,7 @@ function rewrite(file: string, before: string, after: string): void {
  * history, then runs the same edit through a flag-off `update`. Used where a
  * from-scratch full build legitimately differs from any incremental update
  * (an in-place signature change keeps the previous symbolId on every
- * incremental path; see the phase-09 report's residual risks).
+ * incremental path; see the residual risks in docs/24 §24.4).
  */
 function twinWithHistory(sourceDirectory: string, label: string): string {
   const target = makeEmptyProject(label);
@@ -266,22 +274,21 @@ describe('narrow file fast path: fallback', () => {
   it('falls back on a changed exported signature', async () => {
     enableFastPath();
     const { directory } = await indexedFixture('F21-file-fastpath', 'fp-signature');
-    const twin = twinWithHistory(directory, 'fp-signature-twin');
-    for (const project of [directory, twin]) {
-      rewrite(
-        path.join(project, 'src', 'core.ts'),
-        'export function sum(a: number, b: number): number',
-        'export function sum(a: number, b: string): number',
-      );
-    }
+    rewrite(
+      path.join(directory, 'src', 'core.ts'),
+      'export function sum(a: number, b: number): number',
+      'export function sum(a: number, b: string): number',
+    );
     const traced = await build(directory, 'update');
     expect(fastPathMessages(traced.events)).toContain('fastpath-fallback reason=signature-changed');
-    // A from-scratch full build mints a new symbolId for the changed signature
-    // while every incremental path keeps the previous one (also true with the
-    // flag off), so the meaningful comparison here is "fallback == flag-off
-    // incremental" over the same identity history.
-    await flagOffUpdate(twin);
-    expectEquivalent(directory, twin);
+    // ANX-A04: identity is derived from the declaration structure on every
+    // path, so a from-scratch full build mints the same new symbolId and the
+    // 12.2 gate can compare directly (no twin identity history may hide it).
+    const reference = await fullReference(directory, 'fp-signature-full');
+    // The clean-room twin has no migration history, so the history-dependent
+    // identityConfidence is excluded; the deterministic symbolId set is still
+    // compared (ANX-A04, docs/12 12.2 note D-2).
+    expectEquivalent(directory, reference, false);
   });
 
   it('falls back when the previous source snapshot is missing and then warms the cache', async () => {

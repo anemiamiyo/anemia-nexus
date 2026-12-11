@@ -11,6 +11,7 @@ import {
   parseChildMessage,
   rootBuildOutcomeSchema,
   toWireTask,
+  validateRootOutcomeIdentity,
   type ChildMessage,
   type RootBuildTask,
 } from './protocol.js';
@@ -117,7 +118,7 @@ function sanitizedEnv(): NodeJS.ProcessEnv {
     'USERPROFILE',
     'APPDATA',
     'LOCALAPPDATA',
-    // Internal experiment switch (docs/phase-09-file-fastpath-report.md):
+    // Internal experiment switch (docs/24-implementation-status.md §24.4):
     // a worker must observe the same value as the parent, otherwise a
     // multi-root build would silently disable the fast path per root.
     'NEXUS_FILE_FASTPATH',
@@ -149,6 +150,8 @@ export class RootWorkerClient {
   private readonly child: ChildProcess;
   private readonly options: WorkerRuntimeOptions;
   private readonly startedRoot: boolean;
+  /** ANX-C15: the only rootId this worker is allowed to report. */
+  private readonly expectedRootId: string | null;
   private readonly onProgress: ((event: BuildProgressEvent) => void) | undefined;
   private readonly onStarted: (() => void) | undefined;
   private readonly onResource: WorkerRuntimeOptions['onResource'];
@@ -161,10 +164,16 @@ export class RootWorkerClient {
   private stderr = '';
   private memoryStarted = false;
 
-  private constructor(child: ChildProcess, options: WorkerRuntimeOptions, startedRoot: boolean) {
+  private constructor(
+    child: ChildProcess,
+    options: WorkerRuntimeOptions,
+    startedRoot: boolean,
+    expectedRootId: string | null,
+  ) {
     this.child = child;
     this.options = options;
     this.startedRoot = startedRoot;
+    this.expectedRootId = expectedRootId;
     this.onProgress = options.onProgress;
     this.onStarted = options.onStarted;
     this.onResource = options.onResource;
@@ -254,7 +263,12 @@ export class RootWorkerClient {
       const failure = spawnErrorMessage(error);
       throw new WorkerUnavailableError(failure.reason, failure.code);
     }
-    const client = new RootWorkerClient(child, options, task !== null);
+    const client = new RootWorkerClient(
+      child,
+      options,
+      task !== null,
+      task === null ? null : task.root.rootId,
+    );
     try {
       client.send({
         type: 'worker-init',
@@ -291,6 +305,14 @@ export class RootWorkerClient {
       return;
     }
     const message = parsed.message;
+    // ANX-C15: a worker is bound to exactly one dispatched root.
+    if (message.type === 'root-start' && this.expectedRootId !== null) {
+      const mismatch = validateRootOutcomeIdentity({ rootId: message.rootId }, this.expectedRootId);
+      if (mismatch !== null) {
+        this.failWaiter(new WorkerUnavailableError(mismatch, 'WORKER_IPC'));
+        return;
+      }
+    }
     if (message.type === 'root-progress') {
       this.onProgress?.(message.event);
       return;
@@ -438,6 +460,19 @@ export class RootWorkerClient {
       throw new WorkerRunError(
         nexusError('E23', 'worker returned an invalid result payload', {
           reason: validated.error.issues.map((issue) => issue.message).join('; '),
+          suggestion: 'This is an implementation defect; rerun with --serial to recover.',
+        }),
+        { started: this.memoryStarted },
+      );
+    }
+    const identityError =
+      this.expectedRootId === null
+        ? 'worker is not bound to a root'
+        : validateRootOutcomeIdentity(validated.data, this.expectedRootId);
+    if (identityError !== null) {
+      throw new WorkerRunError(
+        nexusError('E23', 'worker returned a result for another root', {
+          reason: identityError,
           suggestion: 'This is an implementation defect; rerun with --serial to recover.',
         }),
         { started: this.memoryStarted },

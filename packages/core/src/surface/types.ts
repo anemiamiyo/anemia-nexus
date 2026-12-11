@@ -3,7 +3,16 @@
  * build artifacts: they live in `.nexus/roots/<rootId>/surface.json` and in
  * `nexus.baseline.json`, never as a second source of truth next to the DB.
  */
+import type { StalenessState } from '../model.js';
+
 export type SurfaceClass = 'public' | 'internal' | 'opaque';
+
+/**
+ * Ownership of one symbol in the built API Surface. Reuse/similarity scoping
+ * must use this instead of `symbol.isPublic`: module-level exports are not
+ * Surface entries, and manual overrides/barrels change ownership (ANX-D17).
+ */
+export type SurfaceOwnership = 'public' | 'internal' | 'unknown';
 
 export type SurfaceEvidenceSource =
   'manual-override' | 'package-exports' | 'explicit-entry' | 'barrel-derived' | 'none';
@@ -61,6 +70,12 @@ export interface SurfaceInternalRecord {
   symbolId: string;
   evidenceSources: SurfaceEvidenceSource[];
   primaryEvidenceSource: SurfaceEvidenceSource;
+  /**
+   * Manual `internal` override disagreed with automated public evidence
+   * (package-exports / explicit-entry / barrel-derived). The record keeps both
+   * evidence sources and the snapshot warning names the conflict (ANX-D08).
+   */
+  manualOverrideConflict?: boolean;
 }
 
 export interface SurfaceOpaqueRecord {
@@ -162,4 +177,14 @@ export interface SurfaceDiff {
   items: SurfaceDiffItem[];
   warnings: Array<{ code: string; message: string; severity: 'warning' | 'error' }>;
   notes: string[];
+  /**
+   * Index freshness of the current Surface at diff time (ANX-D09, docs/15.2).
+   * `fresh` means the `.nexus` surface was rebuilt after the last source edit;
+   * anything else means the diff describes the last build, not the working
+   * tree, and the caller must not present a green result as authoritative.
+   * Optional so older serialized diffs and the pure `diffSnapshots` helper stay
+   * valid; `diffCurrentSurface` always sets it.
+   */
+  staleness?: StalenessState;
+  staleReason?: string | null;
 }

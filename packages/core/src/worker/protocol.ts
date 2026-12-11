@@ -181,27 +181,115 @@ export const buildProgressEventSchema = z.strictObject({
   message: z.string().max(8192),
 });
 
+// ANX-C15: worker output is untrusted input. Counts are bounded non-negative
+// integers, `coverage`/`vue`/`changed` get explicit shapes, and `rootId`
+// identity is checked against the dispatched task in worker/client.ts.
+const countSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+const rssSchema = z.number().nonnegative().max(1_000_000);
+
+const coverageSchema = z.looseObject({
+  filesCovered: countSchema,
+  filesSkipped: countSchema,
+  filesIgnored: countSchema,
+  filesFailed: countSchema,
+  resolved: countSchema,
+  unresolved: countSchema,
+  unmapped: countSchema,
+  filteredInternal: countSchema,
+  semanticCoverage: z.number().min(0).max(1).nullable(),
+  filesSkippedBySize: countSchema,
+  filesOutsideRoot: countSchema,
+  hashCollisions: countSchema,
+  styleFiles: countSchema.optional(),
+  styleEdges: countSchema.optional(),
+  styleResolved: countSchema.optional(),
+  styleUnresolved: countSchema.optional(),
+  dependencies: countSchema.optional(),
+  calls: countSchema.optional(),
+  crossRootEdges: countSchema.optional(),
+  architectureViolations: countSchema.optional(),
+});
+
+const propsCoverageSchema = z.strictObject({
+  resolved: countSchema,
+  total: countSchema,
+  unresolved: z
+    .array(
+      z.strictObject({
+        name: z.string().max(1024),
+        typeText: z.string().max(4096),
+        reason: z.string().max(2048),
+      }),
+    )
+    .max(10_000),
+});
+
+const vueSummarySchema = z.strictObject({
+  files: countSchema,
+  projected: countSchema,
+  failed: countSchema,
+  symbols: countSchema,
+  mappedSymbols: countSchema,
+  unmappedSymbols: countSchema,
+  filteredInternal: countSchema,
+  components: countSchema,
+  propsCoverage: propsCoverageSchema,
+  templateEdges: z.strictObject({
+    total: countSchema,
+    certain: countSchema,
+    heuristic: countSchema,
+    dynamicUnresolved: countSchema,
+  }),
+  unmappedReasons: z.record(z.string().max(512), countSchema),
+  errors: z.array(z.string().max(4096)).max(1000),
+});
+
+const changedSchema = z.strictObject({
+  added: countSchema,
+  modified: countSchema,
+  deleted: countSchema,
+  renamed: countSchema,
+  total: countSchema,
+  reasons: z.array(z.string().max(512)).max(1000),
+  files: z.array(z.string().max(4096)).max(1_000_000).optional(),
+});
+
 export const rootBuildOutcomeSchema = z.looseObject({
-  rootId: z.string().min(1),
+  rootId: z.string().min(1).max(512),
   ok: z.literal(true),
-  buildId: z.string(),
-  buildFingerprint: z.string(),
-  files: z.number(),
-  symbols: z.number(),
-  references: z.number(),
-  dependencies: z.number(),
-  calls: z.number(),
-  tests: z.number(),
-  coverage: z.unknown(),
-  vue: z.unknown(),
-  degraded: stringArray,
-  peakRssMB: z.number(),
+  buildId: z.string().min(1).max(512),
+  buildFingerprint: z.string().min(1).max(512),
+  files: countSchema,
+  symbols: countSchema,
+  references: countSchema,
+  dependencies: countSchema,
+  calls: countSchema,
+  tests: countSchema,
+  coverage: coverageSchema,
+  vue: vueSummarySchema,
+  degraded: z.array(z.string().max(256)).max(100),
+  peakRssMB: rssSchema,
   mode: z.enum(['full', 'incremental']),
-  changed: z.unknown(),
-  invalidatedFiles: stringArray,
+  changed: changedSchema,
+  invalidatedFiles: z.array(z.string().max(4096)).max(1_000_000),
 });
 
 export type WireRootBuildOutcome = z.infer<typeof rootBuildOutcomeSchema>;
+
+/**
+ * ANX-C15: a worker may only report the root it was dispatched for. Returns a
+ * bounded reason string on mismatch so the caller can fail the root.
+ */
+export function validateRootOutcomeIdentity(
+  outcome: Pick<WireRootBuildOutcome, 'rootId'>,
+  expectedRootId: string,
+): string | null {
+  if (expectedRootId === '') return 'expected rootId is empty';
+  if (outcome.rootId !== expectedRootId) {
+    return `result rootId ${outcome.rootId} does not match dispatched root ${expectedRootId}`;
+  }
+  return null;
+}
 
 export const serializedBuildErrorSchema = z.strictObject({
   code: errorCodeSchema,

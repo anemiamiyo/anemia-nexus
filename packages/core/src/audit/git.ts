@@ -201,6 +201,32 @@ export function diffLineRanges(projectRoot: string, base: string, file: string):
   return ranges;
 }
 
+/**
+ * Working-tree files that Git does not track yet. `git diff <base>` never
+ * reports them, so a brand-new module would be invisible to postflight
+ * (ANX-D11). `--exclude-standard` keeps `.gitignore` semantics intact.
+ */
+export function listUntrackedFiles(projectRoot: string): string[] {
+  let raw: string;
+  try {
+    raw = execFileSync(
+      'git',
+      ['-C', projectRoot, 'ls-files', '--others', '--exclude-standard', '-z'],
+      { encoding: 'utf8', timeout: 30_000, maxBuffer: GIT_MAX_BUFFER, windowsHide: true },
+    );
+  } catch (error) {
+    throw nexusError('E00', 'postflight could not list untracked files', {
+      reason: error instanceof Error ? error.message : String(error),
+      suggestion:
+        'Check that the repository is readable. Untracked files are part of the audit scope and must not be skipped silently.',
+    });
+  }
+  return raw
+    .split('\0')
+    .filter((file) => file !== '')
+    .sort((left, right) => left.localeCompare(right));
+}
+
 export function showFileAtRef(projectRoot: string, base: string, file: string): string | null {
   try {
     return execFileSync('git', ['-C', projectRoot, 'show', `${base}:${file}`], {

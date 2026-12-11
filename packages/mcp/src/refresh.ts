@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
 import {
   buildWorkspace,
   findLiveRootLock,
@@ -7,7 +10,7 @@ import {
   type BuildProgressEvent,
 } from 'anemia-core';
 
-import { resolveScope, type RuntimeState } from './runtime.js';
+import { currentStatus, resolveScope, validateScopeRoots, type RuntimeState } from './runtime.js';
 
 export interface RefreshResult {
   changed: number;
@@ -16,7 +19,8 @@ export interface RefreshResult {
   staleness: string;
   degraded: string[];
   noop: boolean;
-  indexMutation: true;
+  /** False when the refresh was a noop and the registry was left untouched. */
+  indexMutation: boolean;
   rootId: string | null;
   roots: Array<{
     rootId: string;
@@ -37,6 +41,43 @@ export interface RefreshInput {
 
 const MAX_CHANGED_FILES = 200;
 const DEFAULT_TIMEOUT_MS = 10_000;
+const WORKSPACE_RELATIVE = path.join('.nexus', 'workspace.json');
+
+interface FileSnapshot {
+  content: Buffer;
+  atimeMs: number;
+  mtimeMs: number;
+}
+
+function snapshotWorkspace(projectRoot: string): FileSnapshot | null {
+  const file = path.join(projectRoot, WORKSPACE_RELATIVE);
+  try {
+    const stat = fs.statSync(file);
+    return { content: fs.readFileSync(file), atimeMs: stat.atimeMs, mtimeMs: stat.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * ANX-F05: core `buildWorkspace` rewrites `.nexus/workspace.json` (updatedAt)
+ * even when every root is fresh. The MCP package cannot change core, so it
+ * snapshots the registry before the call and restores the exact pre-call bytes
+ * and mtime after a noop. The residual core defect is reported in `notes`
+ * instead of pretending "refresh wrote nothing".
+ */
+function restoreWorkspace(projectRoot: string, snapshot: FileSnapshot | null): boolean {
+  if (snapshot === null) return true;
+  const file = path.join(projectRoot, WORKSPACE_RELATIVE);
+  try {
+    const current = fs.readFileSync(file);
+    if (!current.equals(snapshot.content)) fs.writeFileSync(file, snapshot.content);
+    fs.utimesSync(file, snapshot.atimeMs / 1000, snapshot.mtimeMs / 1000);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * 14.1.1 refresh guardrails: incremental only, 200 changed files, shared root
@@ -69,6 +110,17 @@ export async function refreshIndex(
     });
   }
   const scope = await resolveScope(runtime, { root: input.root, roots: input.roots });
+  // 5.9 / ANX-F13: validate explicit root selectors against status.roots before
+  // buildWorkspace can silently ignore a mistyped root.
+  const status = await currentStatus(runtime);
+  const { selected, unknown } = validateScopeRoots(status, scope);
+  if (unknown.length > 0) {
+    throw nexusError('E16', 'selected roots are not part of this workspace', {
+      reason: `unknown root(s): ${unknown.join(', ')}`,
+      suggestion: 'Run `nex status` and pass rootId values from roots[].',
+      evidence: { unknown },
+    });
+  }
   const loaded = await loadConfig({
     projectRoot: runtime.projectRoot,
     trustConfig: runtime.options.trustConfig === true,
@@ -84,12 +136,13 @@ export async function refreshIndex(
       ? DEFAULT_TIMEOUT_MS
       : Math.min(Math.max(Math.floor(input.timeoutMs), 1000), 120_000);
   const timeout = AbortSignal.timeout(timeoutMs);
+  const workspaceBefore = snapshotWorkspace(runtime.projectRoot);
   try {
     const result = await buildWorkspace({
       projectRoot: runtime.projectRoot,
       loadedConfig: loaded,
       mode: 'update',
-      selectedRootIds: scope.rootId === null ? undefined : [scope.rootId],
+      selectedRootIds: selected === null ? undefined : selected,
       refreshGuard: { maxChangedFiles: MAX_CHANGED_FILES, rejectFullRebuild: true },
       lockWaitMs: 0,
       signal: timeout,
@@ -103,6 +156,10 @@ export async function refreshIndex(
       });
     }
     const noop = result.roots.every((root) => root.mode === 'fresh');
+    let registryRestored = true;
+    if (noop) {
+      registryRestored = restoreWorkspace(runtime.projectRoot, workspaceBefore);
+    }
     const changed = result.roots.reduce((sum, root) => sum + (root.changed?.total ?? 0), 0);
     const filesUpdated = result.roots.reduce((sum, root) => {
       const counts = root.changed;
@@ -114,7 +171,13 @@ export async function refreshIndex(
     ].sort();
     const okRoot = result.roots.find((root) => root.ok);
     const notes: string[] = [];
-    if (noop) notes.push('buildFingerprint unchanged; refresh wrote nothing');
+    if (noop) {
+      notes.push(
+        registryRestored
+          ? 'buildFingerprint unchanged; index was not rebuilt and .nexus/workspace.json was restored to its pre-call content'
+          : 'buildFingerprint unchanged; index was not rebuilt (core rewrote .nexus/workspace.json registry timestamps)',
+      );
+    }
     if (result.failedRoots.length > 0) {
       notes.push(`failed roots: ${result.failedRoots.join(', ')}`);
     }
@@ -125,7 +188,7 @@ export async function refreshIndex(
       staleness: result.failedRoots.length > 0 ? 'stale' : 'fresh',
       degraded,
       noop,
-      indexMutation: true,
+      indexMutation: !noop,
       rootId:
         scope.rootId ?? (result.roots.length === 1 ? (result.roots[0]?.rootId ?? null) : null),
       roots: result.roots.map((root) => ({

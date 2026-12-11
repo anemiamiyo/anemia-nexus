@@ -9,7 +9,7 @@ import { locatorKey } from './mapping.js';
 import { computeAnonymousSymbolId, computeSymbolId } from './symbol-id.js';
 
 /**
- * Experimental **narrow file fast path** ("方案 D", docs/phase-09-file-fastpath-report.md).
+ * Experimental **narrow file fast path** ("方案 D", docs/24-implementation-status.md §24.4).
  *
  * This module is deliberately pure: source texts in, decision out. It never
  * reads the filesystem, the database or any global state, so every rule below

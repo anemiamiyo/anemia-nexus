@@ -22,6 +22,13 @@ export interface PreviousIdentity {
   symbolId: string;
   confidence: IdentityConfidence;
   evidence: string[];
+  /** Previous declaration shape; collected for E2/E3/E5 evidence (docs/05 5.2.4). */
+  path: string;
+  kind: string;
+  nameChain: string;
+  signature: string;
+  visibility: string;
+  exportKind: string;
 }
 
 export interface IdentityAssignment {
@@ -91,6 +98,47 @@ function collectDefinitions(index: ScipIndexData): Map<string, DefinitionEntry[]
   return map;
 }
 
+function signatureTokens(signature: string): Set<string> {
+  return new Set(
+    signature
+      .split(/[^A-Za-z0-9_$]+/)
+      .map((token) => token.trim())
+      .filter((token) => token !== ''),
+  );
+}
+
+/** E2 (docs/05 5.2.4): normalized token-level similarity, >= 0.8 required. */
+export function signatureSimilarity(left: string, right: string): number {
+  const a = signatureTokens(left);
+  const b = signatureTokens(right);
+  if (a.size === 0 && b.size === 0) return 1;
+  let intersection = 0;
+  for (const token of a) if (b.has(token)) intersection += 1;
+  return intersection / (a.size + b.size - intersection);
+}
+
+/**
+ * E4 proxy (docs/05 5.2.4): the export graph (visibility + export shape) is
+ * unchanged, so importers/exporters keyed by name chain remain the same pair.
+ */
+function exportGraphConsistent(prior: PreviousIdentity, declaration: DeclarationRecord): boolean {
+  return prior.visibility === declaration.visibility && prior.exportKind === declaration.exportKind;
+}
+
+function withEvidence(evidence: readonly string[], extra: readonly string[]): string[] {
+  return [...new Set([...evidence, ...extra])];
+}
+
+/**
+ * Symbol identity is derived deterministically from
+ * `rootId + kind + nameChain + structuralFingerprint` (docs/05 5.2.2) and is
+ * never copied from a previous build. That is what makes an incremental update
+ * and a from-scratch full build over the same sources produce identical IDs
+ * (docs/12 12.2). The previous build is used only to collect 5.2.4 migration
+ * evidence, set `identityConfidence`, and expose low-confidence / ambiguous
+ * migrations; a symbol whose structure changed gets a new identity and the old
+ * one is retired by the history table.
+ */
 export function assignIdentities(
   declarations: readonly DeclarationRecord[],
   rootId: string,
@@ -99,6 +147,21 @@ export function assignIdentities(
   const used = new Map<string, string>();
   const collisionsByLocator: string[] = [];
   const assignments: IdentityAssignment[] = [];
+
+  const priorBySymbolId = new Map<string, PreviousIdentity>();
+  const priorByStructure = new Map<string, PreviousIdentity[]>();
+  const priorByName = new Map<string, PreviousIdentity[]>();
+  for (const prior of previous.values()) {
+    priorBySymbolId.set(prior.symbolId, prior);
+    const structureKey = `${prior.kind}\u0000${prior.nameChain}\u0000${prior.signature}`;
+    const structureList = priorByStructure.get(structureKey) ?? [];
+    structureList.push(prior);
+    priorByStructure.set(structureKey, structureList);
+    const nameKey = `${prior.kind}\u0000${prior.nameChain}`;
+    const nameList = priorByName.get(nameKey) ?? [];
+    nameList.push(prior);
+    priorByName.set(nameKey, nameList);
+  }
 
   const sorted = [...declarations].sort((left, right) => {
     if (left.path !== right.path) return left.path < right.path ? -1 : 1;
@@ -110,16 +173,21 @@ export function assignIdentities(
     const key = locatorKey(declaration);
     let symbolId: string;
     let volatile = declaration.isAnonymous;
-    let identityConfidence: IdentityConfidence = declaration.isAnonymous ? 'medium' : 'high';
-    let identityEvidence: string[] = declaration.isAnonymous
-      ? ['position-anchored']
-      : ['same-build'];
+    let identityConfidence: IdentityConfidence;
+    let identityEvidence: string[];
     const importAlias = (
       declaration as DeclarationRecord & {
         importAlias?: { module: string; imported: string };
       }
     ).importAlias;
-    const prior = previous.get(key);
+    const atLocator = previous.get(key);
+    const structuralCandidates =
+      priorByStructure.get(
+        `${declaration.kind}\u0000${declaration.nameChain}\u0000${declaration.signature}`,
+      ) ?? [];
+    const nameCandidates =
+      priorByName.get(`${declaration.kind}\u0000${declaration.nameChain}`) ?? [];
+
     if (importAlias !== undefined) {
       // Import bindings stay queryable (the Vue oracle counts top-level script
       // bindings) but are position-anchored aliases: two files importing the
@@ -139,10 +207,6 @@ export function assignIdentities(
         'position-anchored',
         `import-alias:${importAlias.module}:${importAlias.imported}`,
       ];
-    } else if (prior !== undefined) {
-      symbolId = prior.symbolId;
-      identityConfidence = prior.confidence;
-      identityEvidence = [...prior.evidence, 'same-locator'];
     } else if (declaration.isAnonymous) {
       symbolId = computeAnonymousSymbolId({
         rootId,
@@ -152,6 +216,8 @@ export function assignIdentities(
         startCol: declaration.startCol,
         syntaxContextHash: declaration.syntaxContextHash,
       });
+      identityConfidence = 'medium';
+      identityEvidence = ['position-anchored'];
     } else {
       symbolId = computeSymbolId({
         rootId,
@@ -159,6 +225,95 @@ export function assignIdentities(
         nameChain: declaration.nameChain,
         structuralFingerprint: declaration.structuralFingerprint,
       });
+      const priorWithSameId = priorBySymbolId.get(symbolId);
+      if (priorWithSameId !== undefined) {
+        if (atLocator !== undefined && atLocator.symbolId === symbolId) {
+          // Same declaration, same place: E3+E5 hold by construction and the
+          // export shape is unchanged (E4) => high (5.2.4). Confidence is
+          // sticky: once an identity was created by a low-confidence migration
+          // it must not silently upgrade on the next build, otherwise
+          // `update` and a same-history `build --rebuild` would disagree.
+          identityConfidence = atLocator.confidence;
+          identityEvidence = withEvidence(
+            ['E3', 'E5'],
+            [
+              ...(exportGraphConsistent(priorWithSameId, declaration) ? ['E4'] : []),
+              ...atLocator.evidence,
+            ],
+          );
+        } else if (atLocator !== undefined || structuralCandidates.length > 1) {
+          // The locator now holds a different identity, or several identical
+          // declarations could own this structure: do not guess (5.2.5.6).
+          identityConfidence = 'low';
+          identityEvidence = withEvidence(
+            ['E3', 'E5', 'E21', 'identityAmbiguous'],
+            [
+              ...(atLocator !== undefined ? [`candidate:${atLocator.symbolId}`] : []),
+              ...structuralCandidates.map((candidate) => `candidate:${candidate.symbolId}`),
+            ],
+          );
+        } else {
+          // File moved/renamed but the declaration structure is unchanged. The
+          // deterministic ID is preserved; E1 (git rename) is not collected in
+          // this build, so confidence is high only when E4 also holds. A low
+          // confidence inherited from the creating migration stays low.
+          const strong = exportGraphConsistent(priorWithSameId, declaration);
+          identityConfidence =
+            priorWithSameId.confidence === 'low' ? 'low' : strong ? 'high' : 'medium';
+          identityEvidence = withEvidence(
+            ['E3', 'E5', 'moved'],
+            [
+              ...(strong ? ['E4'] : []),
+              ...(priorWithSameId.confidence === 'low' ? priorWithSameId.evidence : []),
+            ],
+          );
+        }
+      } else if (atLocator !== undefined) {
+        // Same file/position but the declaration structure changed. A low
+        // confidence match must not inherit the old ID (5.2.5.5); the new
+        // deterministic ID is used and the old one is retired by the history.
+        const evidence = ['E5', 'structure-changed', 'identityLowConfidence'];
+        if (signatureSimilarity(atLocator.signature, declaration.signature) >= 0.8) {
+          evidence.push('E2');
+        }
+        identityConfidence = 'low';
+        identityEvidence = withEvidence(
+          evidence,
+          nameCandidates.length > 1
+            ? [
+                'E21',
+                'identityAmbiguous',
+                ...nameCandidates.map((candidate) => `candidate:${candidate.symbolId}`),
+              ]
+            : [],
+        );
+      } else if (nameCandidates.length > 0) {
+        // A same-named declaration disappeared elsewhere; a move+edit and a
+        // delete+add cannot be distinguished, so report it as unverified.
+        const evidence = ['E5', 'structure-changed', 'identityUnverified'];
+        if (
+          nameCandidates.some(
+            (candidate) => signatureSimilarity(candidate.signature, declaration.signature) >= 0.8,
+          )
+        ) {
+          evidence.push('E2');
+        }
+        identityConfidence = 'low';
+        identityEvidence = withEvidence(
+          evidence,
+          nameCandidates.length > 1
+            ? [
+                'E21',
+                'identityAmbiguous',
+                ...nameCandidates.map((candidate) => `candidate:${candidate.symbolId}`),
+              ]
+            : [],
+        );
+      } else {
+        // First assignment (5.2.6): high confidence, no migration involved.
+        identityConfidence = 'high';
+        identityEvidence = ['same-build', 'E3', 'E5'];
+      }
     }
 
     const existingLocator = used.get(symbolId);
@@ -370,6 +525,10 @@ export function mapSymbolsAndReferences(options: ExtractReferencesOptions): Mapp
       if (!targetMapped) {
         if (isExternalSymbol(occurrence.symbol, projectDefinitionSymbols)) {
           externalReferences += 1;
+          // ANX-A16: use the canonical docs/08 8.1.3 reason vocabulary
+          // (`external-package`) instead of dropping the reason entirely.
+          unmappedReasonCounts['external-package'] =
+            (unmappedReasonCounts['external-package'] ?? 0) + 1;
           continue;
         }
         localOrUnmappedReferences += 1;
@@ -402,7 +561,7 @@ export function mapSymbolsAndReferences(options: ExtractReferencesOptions): Mapp
         analysisEngine: 'scip',
         line: line + 1,
         col,
-        unresolvedReason: targetMapped ? null : 'unmapped-project-symbol',
+        unresolvedReason: targetMapped ? null : 'mapping',
         buildId: options.buildId,
       });
     }

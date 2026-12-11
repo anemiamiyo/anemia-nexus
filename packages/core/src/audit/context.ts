@@ -72,11 +72,19 @@ export interface ContextInput {
   degraded?: string[];
 }
 
+/**
+ * Assemble the layered packet. This function is deliberately *not* a truncation
+ * point: every direct relation, indirect relation, similar candidate, related
+ * test and related doc is carried through. `runContext` (context-service) owns
+ * the single page cap and emits the consumable `nextCursor`/`truncated`
+ * contract, so preflight can never hand out a cursor that the CLI rejects
+ * (ANX-D06). `counts.total` therefore always reflects the pre-truncation total.
+ */
 export function buildTaskContext(input: ContextInput): TaskContextPacket {
   const summary: ContextItem[] = [];
   const relations: ContextItem[] = [];
   relations.push(
-    ...input.direct.slice(0, 50).map((item) => ({
+    ...input.direct.map((item) => ({
       kind: 'dependent' as const,
       path: item.path,
       line: item.line,
@@ -88,7 +96,7 @@ export function buildTaskContext(input: ContextInput): TaskContextPacket {
     })),
   );
   relations.push(
-    ...input.indirect.slice(0, 100).map((item) => ({
+    ...input.indirect.map((item) => ({
       kind: 'dependent' as const,
       path: item.path,
       line: item.line,
@@ -100,7 +108,7 @@ export function buildTaskContext(input: ContextInput): TaskContextPacket {
     })),
   );
   summary.push(
-    ...input.similar.slice(0, 10).map((item) => ({
+    ...input.similar.map((item) => ({
       kind: 'similar' as const,
       path: item.path,
       line: item.line,
@@ -112,7 +120,7 @@ export function buildTaskContext(input: ContextInput): TaskContextPacket {
     })),
   );
   summary.push(
-    ...input.tests.slice(0, 20).map((item) => ({
+    ...input.tests.map((item) => ({
       kind: 'test' as const,
       path: item.testFile,
       line: item.line,
@@ -124,7 +132,7 @@ export function buildTaskContext(input: ContextInput): TaskContextPacket {
     })),
   );
   summary.push(
-    ...input.docs.slice(0, 20).map((item) => ({
+    ...input.docs.map((item) => ({
       kind: 'doc' as const,
       path: item.path,
       line: item.line,
@@ -135,8 +143,7 @@ export function buildTaskContext(input: ContextInput): TaskContextPacket {
       confidence: 'heuristic',
     })),
   );
-  const total = input.direct.length + input.indirect.length + input.similar.length;
-  const truncated = input.direct.length > 50 || input.indirect.length > 100;
+  const total = summary.length + relations.length;
   return {
     command: 'context',
     task: input.task,
@@ -144,18 +151,15 @@ export function buildTaskContext(input: ContextInput): TaskContextPacket {
     layers: { summary, relations, source: [] },
     counts: {
       total,
-      returned:
-        Math.min(input.direct.length, 50) +
-        Math.min(input.indirect.length, 100) +
-        Math.min(input.similar.length, 10),
+      returned: total,
       certain: input.counts.certain,
       heuristic: input.counts.heuristic,
       dynamicUnresolved: input.counts.dynamicUnresolved,
       partial: input.counts.partial,
     },
     coverage: input.coverage,
-    truncated,
-    nextCursor: truncated ? 'context:relations:100' : null,
+    truncated: false,
+    nextCursor: null,
     staleness: input.staleness,
     buildFingerprint: input.buildFingerprint,
     budget: {
@@ -167,6 +171,7 @@ export function buildTaskContext(input: ContextInput): TaskContextPacket {
     notes: [
       'context source layer is disabled unless --context-lines is provided',
       'preflight, nex context and MCP context share this packet implementation',
+      'the packet carries every layer item; paging and the truncated/nextCursor contract are applied by `nex context`',
     ],
     degraded: [...new Set(input.degraded ?? [])].sort(),
   };

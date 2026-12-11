@@ -3,8 +3,8 @@
  * The eight tools share anemia-core query logic with the CLI; this package
  * owns only protocol registration, format fallback and the refresh guard.
  */
-export { createMcpServer, startMcpServer } from './server.js';
-export type { CreatedMcpServer, StartedMcpServer } from './server.js';
+export { attachStdinClose, createMcpServer, startMcpServer } from './server.js';
+export type { CreatedMcpServer, StartedMcpServer, StdinCloseOptions } from './server.js';
 export type { McpServerOptions, RuntimeState } from './runtime.js';
 export {
   createRuntime,
@@ -15,6 +15,13 @@ export {
   scheduleWatchRefresh,
 } from './runtime.js';
 export { refreshIndex } from './refresh.js';
-export { resolveFormat, renderCompact, renderErrorText } from './format.js';
-export type { FormatDecision, McpFormat } from './format.js';
+export {
+  applyContentBudget,
+  MAX_CONTENT_CHARS,
+  renderCompact,
+  renderErrorText,
+  resolveFormat,
+  sanitizeText,
+} from './format.js';
+export type { ContentBudgetResult, FormatDecision, McpFormat, SanitizeOptions } from './format.js';
 export { TOOL_NAMES } from './tool-names.js';

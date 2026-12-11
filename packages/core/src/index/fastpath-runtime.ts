@@ -259,7 +259,7 @@ export function evaluateFastPath(input: EvaluateFastPathInput): FastPathEvaluati
     // top level) live in `fastpath.ts` and are unit-tested. At runtime any
     // `.vue` edit is refused here: the SFC shadow SCIP is per-build, so a
     // script-body change cannot be re-analysed without the whole shadow
-    // program (see the phase-09 report, P0.4).
+    // program (see docs/24-implementation-status.md §24.4).
     return ineligible(
       'vue-scip-full-required',
       '.vue changes require the full-SFC SCIP',
@@ -518,8 +518,7 @@ export function collectAmbientContextFiles(
 ): string[] {
   const candidates = files
     .filter(
-      (file) =>
-        (file.language === 'ts' || file.language === 'tsx') && !file.path.endsWith('.d.ts'),
+      (file) => (file.language === 'ts' || file.language === 'tsx') && !file.path.endsWith('.d.ts'),
     )
     .sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
   const selected: string[] = [];

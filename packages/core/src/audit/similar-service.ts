@@ -1,13 +1,20 @@
 import type { Coverage, Counts, StalenessState, SymbolRecord } from '../model.js';
 import { nexusError } from '../errors.js';
-import { prepareContext, selectScope, type QueryOptions } from '../query/service.js';
+import { decodeOffsetCursor, encodeOffsetCursor } from '../query/cursor.js';
+import {
+  noResultEvidence,
+  prepareContext,
+  selectScope,
+  type QueryOptions,
+} from '../query/service.js';
 import { databasePath } from '../store/manifest.js';
 import {
   defaultCandidateLister,
   extractSymbolNames,
-  scoreCandidate,
+  rankSimilarCandidates,
   splitIdentifier,
   SIMILARITY_RULES_VERSION,
+  type SimilarCandidateRecord,
   type SimilarityCandidate,
 } from './similar.js';
 import {
@@ -18,12 +25,16 @@ import {
   searchSymbols,
   type ReadStore,
 } from '../store/read.js';
+import { readSurface } from '../surface/store.js';
+import { buildSurfaceLookup, surfaceOwnershipOf, type SurfaceLookup } from '../surface/service.js';
 import type { RootStatus, WarningItem } from '../status.js';
 
 export interface SimilarOptions extends QueryOptions {
   top?: number;
   scope?: 'public' | 'all';
   explain?: boolean;
+  /** Opaque offset token from a previous `nextCursor` (ANX-D07). */
+  cursor?: string | null;
 }
 
 export interface SimilarTarget {
@@ -50,8 +61,8 @@ export interface SimilarData {
   noSimilarFound: boolean;
   counts: Counts;
   coverage: Coverage;
-  truncated: false;
-  nextCursor: null;
+  truncated: boolean;
+  nextCursor: string | null;
   staleness: StalenessState;
   buildFingerprint: string | null;
   degraded: string[];
@@ -162,10 +173,11 @@ function resolveTarget(
     if (matches.length === 0) {
       closeAll();
       if (query.startsWith('s_')) {
+        const evidence = noResultEvidence(roots);
         throw nexusError('E05', 'symbol does not exist', {
-          reason: `symbolId ${query} is not present in the selected roots`,
+          reason: `symbolId ${query} is not present in the selected roots: ${evidence.reason}`,
           suggestion: 'Run `nex search <name>` or rebuild the index.',
-          evidence: { roots: roots.map((root) => root.rootId), covered: true },
+          evidence,
         });
       }
       return null;
@@ -247,13 +259,13 @@ export async function runSimilar(options: SimilarOptions, query: string): Promis
       const extracted = extractSymbolNames(query, lookup);
       extraction = extracted.names;
       if (extracted.symbols.length === 0) {
+        const evidence = noResultEvidence(roots);
         throw nexusError('E05', 'symbol does not exist', {
-          reason: `no symbol named ${query} in the selected roots; natural-language extraction failed: ${extracted.names.message}`,
+          reason: `no symbol named ${query} in the selected roots: ${evidence.reason}; natural-language extraction failed: ${extracted.names.message}`,
           suggestion: 'Pass a symbol name, a symbolId, or a more specific task description.',
           evidence: {
-            roots: roots.map((root) => root.rootId),
+            ...evidence,
             terms: extracted.names.terms,
-            covered: true,
           },
         });
       }
@@ -291,7 +303,33 @@ export async function runSimilar(options: SimilarOptions, query: string): Promis
     const target = targetInfo.symbol;
     const targetModule = targetInfo.module;
     const terms = splitIdentifier(target.name);
-    const candidates = new Map<string, SimilarityCandidate>();
+    const surfaceLookups = new Map<string, SurfaceLookup>();
+    const lookupFor = (rootId: string): SurfaceLookup => {
+      const cached = surfaceLookups.get(rootId);
+      if (cached !== undefined) return cached;
+      const read = readSurface(options.projectRoot, rootId);
+      let lookup: SurfaceLookup;
+      if (read.surface === null || !read.matchesManifest) {
+        // ANX-D17: Surface ownership, not symbol.isPublic. If the Surface is
+        // unavailable, declare the fallback instead of implying Surface data.
+        context.warnings.push({
+          code: 'E11',
+          message: `root ${rootId}: API Surface is unavailable (${read.error ?? 'surface.json does not match manifest'}); similarity scope falls back to module exports`,
+          severity: 'warning',
+        });
+        lookup = buildSurfaceLookup(null);
+      } else {
+        lookup = buildSurfaceLookup(read.surface);
+      }
+      surfaceLookups.set(rootId, lookup);
+      return lookup;
+    };
+    const ownershipOf = (symbol: SymbolRecord) => {
+      const lookup = surfaceLookups.get(symbol.rootId);
+      if (lookup === undefined) return symbol.isPublic ? 'public' : 'internal';
+      return surfaceOwnershipOf(lookup, symbol.symbolId);
+    };
+    const records: SimilarCandidateRecord[] = [];
     const candidateSignatures: Record<string, string> = {};
     for (const root of roots) {
       const store =
@@ -300,42 +338,45 @@ export async function runSimilar(options: SimilarOptions, query: string): Promis
           : openReadStore(databasePath(options.projectRoot, root.rootId));
       if (store === null) continue;
       if (root.rootId !== targetInfo.rootId) openStores.push(store);
+      lookupFor(root.rootId);
       const lister = defaultCandidateLister(store);
       const listed = lister(terms.length === 0 ? [target.name] : terms);
       for (const candidate of listed) {
         if (candidate.symbolId === target.symbolId) continue;
-        if (scope === 'public' && !candidate.isPublic) continue;
-        const module = readOwnerModule(store, candidate.path);
-        const scored = scoreCandidate(target, candidate, targetModule, module);
-        if (scored.score <= 0) continue;
-        const existing = candidates.get(scored.candidate.symbolId);
-        if (existing === undefined || existing.score < scored.score) {
-          candidates.set(scored.candidate.symbolId, scored);
-          candidateSignatures[scored.candidate.symbolId] = candidate.signature;
-        }
+        records.push({ symbol: candidate, module: readOwnerModule(store, candidate.path) });
+        candidateSignatures[candidate.symbolId] = candidate.signature;
       }
     }
 
-    const ordered = [...candidates.values()]
-      .sort(
-        (left, right) =>
-          right.score - left.score ||
-          left.candidate.name.localeCompare(right.candidate.name) ||
-          left.location.path.localeCompare(right.location.path) ||
-          left.candidate.symbolId.localeCompare(right.candidate.symbolId),
-      )
-      .slice(0, top);
+    const ranked = rankSimilarCandidates(target, records, {
+      scope,
+      terms,
+      minScore: 0,
+      ownershipOf,
+      targetModule,
+      targetOwnership: ownershipOf(target),
+    });
+    const offset = decodeOffsetCursor(options.cursor ?? null, { command: 'similar' });
+    if (offset > ranked.length) {
+      throw nexusError('E00', 'cursor offset is out of range', {
+        reason: `offset ${offset} exceeds the ${ranked.length} scored similar candidates`,
+        suggestion: 'Restart `nex similar` without --cursor.',
+      });
+    }
+    const page = ranked.slice(offset, offset + top);
+    const truncated = offset + page.length < ranked.length;
+    const nextCursor = truncated ? encodeOffsetCursor(offset + page.length) : null;
     const staleness = worstStaleness(roots);
     const buildFingerprint = roots.length === 1 ? (roots[0]?.buildFingerprint ?? null) : null;
     if (roots.length > 1) {
       notes.push('multiple roots: buildFingerprint is omitted; see status.roots[]');
     }
-    if (candidates.size > ordered.length) {
+    if (truncated) {
       notes.push(
-        `--top ${top} applied: ${candidates.size} candidates were scored, ${candidates.size - ordered.length} omitted; raise --top to see more`,
+        `--top ${top} applied: ${ranked.length} candidates were scored, ${ranked.length - offset - page.length} omitted; continue with --cursor ${nextCursor ?? ''} or raise --top`,
       );
     }
-    if (ordered.length === 0) {
+    if (page.length === 0) {
       notes.push(
         `no-similar-found within scope ${scope} (${roots.map((root) => root.rootId).join(', ')}), rules ${SIMILARITY_RULES_VERSION}`,
       );
@@ -350,21 +391,21 @@ export async function runSimilar(options: SimilarOptions, query: string): Promis
       target: targetOf(target, targetModule),
       scope,
       roots: roots.map((root) => root.rootId),
-      candidates: ordered,
+      candidates: page,
       rulesVersion: SIMILARITY_RULES_VERSION,
       isHeuristic: true,
-      noSimilarFound: ordered.length === 0,
+      noSimilarFound: page.length === 0,
       counts: {
-        total: candidates.size,
-        returned: ordered.length,
+        total: ranked.length,
+        returned: page.length,
         certain: 0,
-        heuristic: ordered.length,
+        heuristic: page.length,
         dynamicUnresolved: 0,
-        partial: staleness === 'fresh' ? 0 : ordered.length,
+        partial: staleness === 'fresh' ? 0 : page.length,
       },
       coverage: aggregateCoverage(roots),
-      truncated: false,
-      nextCursor: null,
+      truncated,
+      nextCursor,
       staleness,
       buildFingerprint,
       degraded: [...new Set(roots.flatMap((root) => root.degraded))].sort(),

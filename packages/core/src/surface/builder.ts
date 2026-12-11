@@ -395,6 +395,7 @@ export function buildSurface(input: BuildSurfaceInput): SurfaceRootSnapshot {
   const publicEntries: SurfaceEntry[] = [];
   const internalById = new Map<string, SurfaceInternalRecord>();
   const publicSymbolIds = new Set<string>();
+  const manualInternalConflictIds = new Set<string>();
 
   const entriesForGroup = (group: EntryGroup): SurfaceEntry | null => {
     if (group.symbols.length === 0) return null;
@@ -431,7 +432,11 @@ export function buildSurface(input: BuildSurfaceInput): SurfaceRootSnapshot {
     ) {
       stability = 'experimental';
     }
-    if (group.symbols.some((symbol) => symbol.identityConfidence !== 'high' || symbol.volatile)) {
+    // Identity confidence is history-dependent metadata (ANX-A03); it must not
+    // leak into Surface stability/surfaceHash, otherwise an incremental update
+    // and a clean-room full build disagree on the same sources (12.2 D-2).
+    // Only position-anchored (volatile) entries are treated as experimental.
+    if (group.symbols.some((symbol) => symbol.volatile)) {
       if (stability === 'stable') stability = 'experimental';
     }
     const signatures = group.symbols
@@ -480,8 +485,26 @@ export function buildSurface(input: BuildSurfaceInput): SurfaceRootSnapshot {
       .map((symbol) => manualAssignments.get(symbol.symbolId))
       .find((entry) => entry !== undefined);
     if (manual?.exposure === 'internal') {
+      // docs/06 §6.1.1 #5: a manual override wins, but it must never silently
+      // hide automated public evidence. Record a conflict warning and keep both
+      // evidence sources on the internal record (ANX-D08).
+      const automated = sortedEvidence(
+        [...group.evidence].filter((source) => source !== 'none' && source !== 'manual-override'),
+      );
+      if (automated.length > 0) {
+        for (const symbol of group.symbols) manualInternalConflictIds.add(symbol.symbolId);
+        warnings.push(
+          `manual override conflict for ${group.name} (${group.symbols[0]?.symbolId ?? ''}): manual internal overrides automated public evidence [${automated.join(', ')}]; the symbol is removed from the public API Surface`,
+        );
+      }
       for (const symbol of group.symbols) {
-        internalById.set(symbol.symbolId, internalRecordOf(symbol, ['manual-override']));
+        internalById.set(symbol.symbolId, {
+          ...internalRecordOf(
+            symbol,
+            automated.length > 0 ? ['manual-override', ...automated] : ['manual-override'],
+          ),
+          ...(automated.length > 0 ? { manualOverrideConflict: true } : {}),
+        });
       }
       continue;
     }
@@ -532,10 +555,17 @@ export function buildSurface(input: BuildSurfaceInput): SurfaceRootSnapshot {
     const manual = manualAssignments.get(symbol.symbolId);
     if (manual?.exposure === 'public') continue;
     if (internalById.has(symbol.symbolId)) continue;
-    internalById.set(
-      symbol.symbolId,
-      internalRecordOf(symbol, manual?.exposure === 'internal' ? ['manual-override'] : ['none']),
-    );
+    const manualInternal = manual?.exposure === 'internal';
+    const conflict = manualInternal && !manualInternalConflictIds.has(symbol.symbolId);
+    if (conflict) {
+      warnings.push(
+        `manual override conflict for ${symbol.name} (${symbol.symbolId}): manual internal overrides an automatically exported symbol (${symbol.path}); it is removed from the public API Surface`,
+      );
+    }
+    internalById.set(symbol.symbolId, {
+      ...internalRecordOf(symbol, manualInternal ? ['manual-override'] : ['none']),
+      ...(conflict ? { manualOverrideConflict: true } : {}),
+    });
   }
 
   // Deduplicate deprecated chains by symbolId; multiple conditions/subpaths for

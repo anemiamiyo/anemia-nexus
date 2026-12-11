@@ -62,13 +62,23 @@ describe('ANX-D02 search truncation is observable', () => {
       fs.mkdirSync(path.join(directory, 'src'), { recursive: true });
       fs.writeFileSync(
         path.join(directory, 'package.json'),
-        JSON.stringify({ name: 'fixd-search-cap', version: '0.0.0', private: true, type: 'module' }),
+        JSON.stringify({
+          name: 'fixd-search-cap',
+          version: '0.0.0',
+          private: true,
+          type: 'module',
+        }),
         'utf8',
       );
       fs.writeFileSync(
         path.join(directory, 'tsconfig.json'),
         JSON.stringify({
-          compilerOptions: { strict: true, module: 'NodeNext', moduleResolution: 'NodeNext', target: 'ES2022' },
+          compilerOptions: {
+            strict: true,
+            module: 'NodeNext',
+            moduleResolution: 'NodeNext',
+            target: 'ES2022',
+          },
           include: ['src/**/*.ts'],
         }),
         'utf8',

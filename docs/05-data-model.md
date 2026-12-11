@@ -59,6 +59,8 @@ rootId               ：root 标识（5.7），跨 root 同名符号天然不撞
 3. **匿名符号**（默认导出、匿名函数、内联组件、`export default {}` 对象成员）使用"位置锚定哈希"：`sha256(rootId ‖ kind ‖ 所在文件相对路径 ‖ 声明起始行列 ‖ 语法上下文哈希)`，一律 `volatile: true`，且在 Surface 与 references 输出中标注 `anonymous`。
 4. **ID 长度为 16 个 base32 字符**（80 bit 熵），在 100 万符号量级下碰撞概率可忽略；碰撞仍按第 2 条处理后置标记。
 
+**实现裁定 D-1（1.0.0，替代 v1.24 的"locator 优先复用"）**：`symbolId` 恒由上式 canonical 计算，**不**从上一构建的 locator 或历史表继承 ID。这样同一份源码在增量更新与从零全量构建中得到完全相同的 ID（12.2 门禁），文件重命名/移动因路径不进入 canonical 而自然保持身份。上一构建只用于 5.2.4 的证据采集、置信度判定与历史迁移记录；结构指纹变化（含签名变化）产生的确定性新 ID 与旧 ID 的 `retired` 记录构成显式迁移，而不是"沿用旧 ID 但结构已变"。由此 5.2.5 第 10 条改为：结构指纹未变（函数体、格式、注释等）时 ID 不变；结构指纹变化时生成新 ID 并按 5.2.4 记录迁移证据。
+
 ### 5.2.3 declarationLocator 的必备字段
 
 | 字段 | 说明 |
@@ -99,6 +101,8 @@ rootId               ：root 标识（5.7），跨 root 同名符号天然不撞
 
 **候选不唯一**（例如两个同名同结构的声明同时新增与删除）：全部保留，写入 `candidates[]`，输出 `identityAmbiguous: true` 并列出每个候选的证据，**禁止强行选一个**。
 
+**实现说明（1.0.0）**：证据由本次构建与最近一次 committed 构建的声明集合对齐得到。`E3` 用结构指纹，`E5` 用 `nameChain`，`E2` 用规范化签名 token 相似度（≥ 0.8），`E4` 用导出可见性与 `exportKind` 是否一致（导出图代理）；`E1`（git `-M` 重命名检测）当前构建未采集，因此纯重命名/移动最高为 `medium`（E3+E5 成立但缺 E1/E4），符合 5.2.8 的允许结果。`low`/歧义迁移一律创建新 ID 并通过 `identityLowConfidence` / `identityAmbiguous` 暴露；置信度具有粘性，一经低置信迁移，后续构建不会自动升为 `high`，以保证增量与同历史全量构建一致。`E6`（引用邻域）当前不作为独立判据采集。
+
 ### 5.2.5 身份迁移规则（强制）
 
 1. 文件移动不直接等同于符号身份变化，必须有证据（5.2.4）。
@@ -110,7 +114,7 @@ rootId               ：root 标识（5.7），跨 root 同名符号天然不撞
 7. 无法确认时：创建新身份，旧身份写入 `SymbolIdHistory` 并标 `status = unknown`（可解释原因）或 `retired`（确认删除）。
 8. **`symbolId` 永不复用**：`retired` 的 ID 不得分配给任何新声明。
 9. **跨 root 移动一律按"删除 + 新增"处理**：旧 ID 标 `retired`，新 root 分配新 ID。理由是多 root 索引互不共享（5.7），跨 root "继承身份"没有数据基础，强行继承等于凭空造边。
-10. 声明内容大幅修改（结构指纹变化）但文件未动：不改变 `symbolId`（同一文件同一位置仍是同一逻辑符号），但必须重算签名并触发 12.1 的下游失效。
+10. 声明内容修改按结构指纹判定（实现裁定 D-1，1.0.0）：结构指纹未变（仅函数体、注释、格式、空白变化）→ 不改变 `symbolId`，但必须重算签名并触发 12.1 的下游失效；结构指纹变化（签名、类型、修饰符等）→ 生成新的确定性 `symbolId`，旧 ID 标 `retired`，按 5.2.4 输出迁移证据与置信度（低置信以 `identityLowConfidence` 暴露）。这条取代 v1.24「结构指纹变化也不改变 ID」的表述，因为后者与 12.2「增量 = 从零全量」在数学上不可同时成立。
 11. 声明删除后在同位置重新创建：默认视为新身份（新 `symbolId`），除非同时满足 `E3` 与 `E6`，此时按 `medium` 处理并标注。
 12. 每次迁移必须输出：迁移结果、置信度、命中证据、候选列表（若有）、判定依据摘要。无判据的迁移视为实现缺陷。
 
@@ -127,6 +131,8 @@ rootId               ：root 标识（5.7），跨 root 同名符号天然不撞
 | `successor_id` | 若身份被判定为延续到新 ID（仅跨 root 场景），记录新 ID；否则为空 |
 
 规则：`active` 每个 `symbolId` 至多一条；查询历史身份时（`nex symbol --history`）按构建指纹倒序返回，需明确标注"该身份在某次构建中已失效"。api-diff 必须能读取历史，否则重命名会被误判为"删一个加一个"。
+
+**实现说明（1.0.0）**：身份延续但 locator 变化（文件移动/重命名）时，写入实现会关闭旧区间（`status=retired`、`valid_to_build=当前指纹`）并以新 locator 开启新的 `active` 区间，因此 `locator_json` 始终描述该区间实际生效的位置；同一 ID 的连续构建则原地更新证据与置信度。跨 root 移动按 5.2.5 第 9 条视为删除 + 新增，`successor_id` 仅在同一次构建能唯一判定跨 root 延续时写入，否则保持 `null`（1.0.0 实现为不判定，不做猜测）。
 
 ### 5.2.7 与跨引擎映射的关系
 
@@ -424,10 +430,14 @@ buildFingerprint = "bf_" + base32( sha256( canonicalFingerprintInput ) )[0..20]
 | 字段 | 来源 | 缺失时 |
 |---|---|---|
 | `filesHash` | 索引范围内全部文件的 `(相对路径, sourceHash)` 排序后的哈希 | 必填，不可为空 |
-| `configHash` | 合并后的生效配置（内置基线 + defaults + root 覆盖）的规范化 JSON 哈希 | 必填 |
+| `configHash` | 合并后的生效配置（内置基线 + defaults + root 覆盖，含 `experimental`/`workspaces`）的规范化 JSON 哈希 | 必填 |
+| `tsconfigHash` | 该 root `tsconfig` 内容哈希（路径别名/include/references/编译选项） | 必填 |
+| `packageHash` | 该 root `package.json` + workspace 锁文件内容哈希（依赖/导出变化 → 外部解析与跨包边失效） | 可为空（无清单时） |
+| `ignoreHash` | 生效忽略规则 + 内置忽略基线摘要（12.5） | 可为空 |
 | `schemaVersion` | 5.5 | 必填 |
-| `analyzerVersion` | `{ scip, typescript, vueLanguageCore, vueTsc, tsMorph }` 五元组 | 必填，逐项记录而非拼接字符串 |
-| `rootSetHash` | 根集合（rootId 列表 + 各自 configHash）哈希 | 单 root 时也有值 |
+| `analyzerVersion` | `{ scip, typescript, vueLanguageCore, vueTsc, tsMorph, vueProjector, vueCompilerSfc }` 七元组（1.0.0 起扩展后两项） | 必填，逐项记录而非拼接字符串 |
+| `projectorVersion` / `compilerSfcVersion` | Vue SFC 投影器与 `@vue/compiler-sfc` 版本；升级等效全局重建（12.1） | 由 analyzer 常量兜底 |
+| `rootSetHash` | 根集合哈希；**1.0.0 起不进入 per-root 指纹 canonical**（根集合变化按 12.1 只失效受影响 root，不影响其它 root 的可复现性）；仍写入 workspace manifest 供 doctor 使用 | 单 root 时也有值 |
 | `nodeVersion` | `process.versions.node` | 必填 |
 | `sqliteVersion` | `node:sqlite` 报告的版本 | 必填 |
 | `platform` | `os.platform()` + `os.arch()` | 必填（用于解释跨平台差异，不参与"是否重建"判定） |
@@ -439,7 +449,7 @@ buildFingerprint = "bf_" + base32( sha256( canonicalFingerprintInput ) )[0..20]
 1. **过期判定**：`filesHash` / `configHash` / `analyzerVersion` / `schemaVersion` 任一变化 → 索引过期，按 12.1 处理。`platform` 与 `gitCommit` 变化不单独触发重建。
 2. **可复现性**：同一指纹必须产出逐字节一致的结果（15.5）；指纹不同则允许结果不同，但差异必须能由指纹差异解释。
 3. **问题复现**：报告缺陷时必须附指纹，否则无法区分"代码问题"与"环境差异"。
-4. **增量 vs 全量校验**：12.2 的门禁要求"增量后的指纹"必须等于"同源全量构建的指纹"；`degraded` 不同则视为不等价，判失败。
+4. **增量 vs 全量校验**：12.2 的门禁要求"增量后的指纹"必须等于"同源全量构建的指纹"；`degraded` 不同则视为不等价，判失败。**1.0.0 补充**：`identityConfidence`/`identityEvidence` 是相对上一构建的历史相关结果；`verifyIncrementalEquivalence` 默认比较它们（同一工作区的 `build --rebuild` 门禁），对"无身份历史的从零孪生项目"可用 `compareIdentityMetadata: false` 只比较确定性身份字段，见 12.2 说明。
 5. **禁止**把 `builtAt` 时间戳纳入指纹（会破坏可复现性）；时间只写 manifest 供人读。
 
 ## 5.12 索引健康与覆盖率口径（v1.24 新增）

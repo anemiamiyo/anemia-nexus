@@ -12,6 +12,7 @@ import {
   offsetToPosition,
   type VueProjection,
 } from '../vue/project.js';
+import { frameworkCalleeReason, type MissReason } from './reasons.js';
 
 export interface CallExtractionInput {
   program: ts.Program;
@@ -189,6 +190,31 @@ function relationFor(resolution: Confidence): RelationClass {
   if (resolution === 'direct' || resolution === 'typed') return 'certain';
   if (resolution === 'heuristic') return 'heuristic';
   return 'dynamic-unresolved';
+}
+
+/**
+ * ANX-B03: an external callee is normally outside the project call graph, but
+ * documented dynamic classes (provide/inject, event bus, runtime registration,
+ * reflection) must still be recorded as unresolved so the blind-spot inventory
+ * can report them instead of silently dropping the relation
+ * (docs/08-relations.md §8.2).
+ */
+function frameworkReasonFor(expression: ts.Expression): MissReason | null {
+  if (ts.isIdentifier(expression)) {
+    return frameworkCalleeReason({
+      identifier: expression.text,
+      property: null,
+      receiverName: null,
+    });
+  }
+  if (ts.isPropertyAccessExpression(expression)) {
+    return frameworkCalleeReason({
+      identifier: null,
+      property: expression.name.text,
+      receiverName: ts.isIdentifier(expression.expression) ? expression.expression.text : null,
+    });
+  }
+  return null;
 }
 
 /** Project-relative source anchor of a callee declaration. */
@@ -419,13 +445,19 @@ export function extractCalls(input: CallExtractionInput): CallExtractionResult {
           }
         }
         if (calleeSymbolId === null && resolution !== 'unresolved') {
-          // External project call (lib / node_modules): skip rather than emit a
-          // misleading unresolved row.
-          const children = node.getChildren(sourceFile);
-          for (let indexChild = children.length - 1; indexChild >= 0; indexChild -= 1) {
-            stack.push(children[indexChild] as ts.Node);
+          // External project call (lib / node_modules). Keep the call edge only
+          // when the callee shape is a documented dynamic class (ANX-B03);
+          // otherwise skip rather than emit a misleading unresolved row.
+          const frameworkReason = frameworkReasonFor(expression);
+          if (frameworkReason === null) {
+            const children = node.getChildren(sourceFile);
+            for (let indexChild = children.length - 1; indexChild >= 0; indexChild -= 1) {
+              stack.push(children[indexChild] as ts.Node);
+            }
+            continue;
           }
-          continue;
+          resolution = 'unresolved';
+          reason = frameworkReason;
         }
         const relationClass = relationFor(resolution);
         if (resolution === 'unresolved') unresolved += 1;
@@ -490,8 +522,17 @@ export function extractCalls(input: CallExtractionInput): CallExtractionResult {
       } else if (candidate.symbolFound && candidate.hasDeclarations) {
         // The declaration exists but the identity index cannot map it (for
         // example a function-local declaration). Skip rather than invent a
-        // call edge; docs/08 8.1 "宁可少给，也不能错给".
-        continue;
+        // call edge; docs/08 8.1 "宁可少给，也不能错给". Vue framework APIs
+        // (provide/inject, bus.on, ...) are still recorded as a documented
+        // dynamic class (ANX-B03).
+        const frameworkReason = frameworkCalleeReason({
+          identifier: candidate.calleeName,
+          property: null,
+          receiverName: null,
+        });
+        if (frameworkReason === null) continue;
+        resolution = 'unresolved';
+        reason = frameworkReason;
       } else {
         const candidates =
           candidate.calleeName === null

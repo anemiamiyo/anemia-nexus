@@ -227,6 +227,13 @@ function resolveTarget(input: {
     }
   }
 
+  // Two-phase resolution (ANX-B11): first look for every candidate that is in
+  // the scanned set; only when none matches do we classify "file exists but was
+  // not scanned" as `ignored`. The pre-fix code returned `ignored` on the first
+  // existing extension (e.g. theme.css) even when a later candidate
+  // (theme.scss) was the indexed file.
+  let sawExistingUnscanned = false;
+  let sawOutsideRoot = false;
   for (const base of bases) {
     for (const candidate of candidateSpecifiers(base.base, input.extensions)) {
       const normalized = candidate.replace(/^\.\//, '');
@@ -235,7 +242,8 @@ function resolveTarget(input: {
         normalized === '..' ||
         path.posix.isAbsolute(normalized)
       ) {
-        return { targetFile: null, resolution: 'unresolved', reason: 'outside-root' };
+        sawOutsideRoot = true;
+        continue;
       }
       const found = input.stylesByPath.get(normalized);
       if (found !== undefined) {
@@ -247,13 +255,21 @@ function resolveTarget(input: {
       }
       const absolute = path.resolve(input.projectRoot, normalized);
       if (!isInside(input.projectRoot, absolute) || !isInside(input.rootAbs, absolute)) {
-        return { targetFile: null, resolution: 'unresolved', reason: 'outside-root' };
+        sawOutsideRoot = true;
+        continue;
       }
       if (fs.existsSync(absolute)) {
-        // The file exists but is not part of the scanned set (ignore / size).
-        return { targetFile: null, resolution: 'unresolved', reason: 'ignored' };
+        // The file exists but is not part of the scanned set (ignore / size);
+        // remember it and keep looking for a scanned sibling extension.
+        sawExistingUnscanned = true;
       }
     }
+  }
+  if (sawOutsideRoot) {
+    return { targetFile: null, resolution: 'unresolved', reason: 'outside-root' };
+  }
+  if (sawExistingUnscanned) {
+    return { targetFile: null, resolution: 'unresolved', reason: 'ignored' };
   }
   return { targetFile: null, resolution: 'unresolved', reason: 'not-found' };
 }

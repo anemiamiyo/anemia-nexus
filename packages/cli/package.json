@@ -1,23 +1,25 @@
 {
   "name": "anemia-cli",
-  "version": "0.1.3",
-  "private": true,
+  "version": "1.0.0",
   "type": "module",
-  "description": "Command-line interface for Anemia Nexus (0.1.3 preview)",
+  "description": "Command-line interface for Anemia Nexus",
   "license": "Apache-2.0",
   "engines": {
     "node": ">=22.16.0"
   },
   "exports": {
     ".": {
-      "types": "./dist/main.d.ts",
-      "import": "./dist/main.js"
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
     }
   },
-  "main": "./dist/main.js",
-  "types": "./dist/main.d.ts",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "files": [
-    "dist"
+    "dist",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
   ],
   "sideEffects": false,
   "bin": {
@@ -26,12 +28,28 @@
     "anemia": "./dist/main.js"
   },
   "dependencies": {
-    "anemia-core": "0.1.3",
-    "anemia-mcp": "0.1.3",
+    "anemia-core": "1.0.0",
+    "anemia-mcp": "1.0.0",
     "commander": "15.1.0"
   },
   "scripts": {
     "build": "tsup",
-    "typecheck": "tsc --noEmit -p ../../tsconfig.typecheck.json"
-  }
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/anemiamiyo/anemia-nexus.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://github.com/anemiamiyo/anemia-nexus#readme",
+  "bugs": {
+    "url": "https://github.com/anemiamiyo/anemia-nexus/issues"
+  },
+  "keywords": [
+    "typescript",
+    "vue",
+    "cli",
+    "code-analysis",
+    "audit"
+  ]
 }

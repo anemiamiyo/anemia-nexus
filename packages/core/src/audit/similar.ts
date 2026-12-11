@@ -1,4 +1,5 @@
 import type { SymbolRecord } from '../model.js';
+import type { SurfaceOwnership } from '../surface/types.js';
 import type { ReadStore } from '../store/read.js';
 import { searchSymbols } from '../store/read.js';
 
@@ -222,6 +223,7 @@ export function scoreCandidate(
   candidate: SymbolRecord,
   targetModule: string | null,
   candidateModule: string | null,
+  ownership: { target?: SurfaceOwnership; candidate?: SurfaceOwnership } = {},
 ): SimilarityCandidate {
   const name = nameScore(target, candidate);
   const targetSignature = parseSignature(target.signature);
@@ -253,7 +255,13 @@ export function scoreCandidate(
     : false;
   const sameModule = targetModule !== null && targetModule === candidateModule;
   const moduleScore = sameModule ? 1 : sameDir ? 0.5 : 0;
-  const surfaceScore = target.isPublic === candidate.isPublic ? 1 : 0;
+  // Surface ownership, never `symbol.isPublic` (ANX-D17). Without a Surface
+  // lookup the fallback keeps the old module-export heuristic so callers that
+  // have no surface.json still get a deterministic score.
+  const targetOwnership = ownership.target ?? (target.isPublic ? 'public' : 'internal');
+  const candidateOwnership = ownership.candidate ?? (candidate.isPublic ? 'public' : 'internal');
+  const sameOwnership = targetOwnership === candidateOwnership;
+  const surfaceScore = sameOwnership ? 1 : 0;
   const tags: string[] = [];
   if (/^use[A-Z]/.test(candidate.name)) tags.push('hook');
   if (candidate.kind === 'component') tags.push('component');
@@ -291,7 +299,7 @@ export function scoreCandidate(
       sameModule,
       sameDir,
       moduleScore,
-      surfaceScope: target.isPublic === candidate.isPublic ? 'same' : 'different',
+      surfaceScope: sameOwnership ? 'same' : 'different',
       surfaceScore,
       structuralTags: tags,
       structuralScore,
@@ -314,33 +322,94 @@ function round(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
-export function findSimilar(
-  store: ReadStore,
-  context: SimilarityContext,
+export interface FindSimilarOptions {
+  top?: number;
+  scope?: 'public' | 'all';
+  terms?: readonly string[];
+  /**
+   * Minimum score kept (exclusive). The default 0 matches the `nex similar`
+   * candidate set: only non-positive scores are dropped. Preflight uses the
+   * same ranking function, threshold and ownership lookup so both entry points
+   * agree (ANX-D07).
+   */
+  minScore?: number;
+  /** Surface ownership lookup; when absent, `symbol.isPublic` is the fallback. */
+  ownershipOf?: (symbol: SymbolRecord) => SurfaceOwnership;
+}
+
+export interface SimilarCandidateRecord {
+  symbol: SymbolRecord;
+  module: string | null;
+}
+
+function ownershipResolver(
+  options: FindSimilarOptions,
+): (symbol: SymbolRecord) => SurfaceOwnership {
+  return options.ownershipOf ?? ((symbol) => (symbol.isPublic ? 'public' : 'internal'));
+}
+
+/**
+ * Single candidate-ranking implementation shared by `nex similar` and
+ * preflight (ANX-D07): scope filter, threshold, deterministic ordering and top
+ * truncation all happen here.
+ */
+export function rankSimilarCandidates(
   target: SymbolRecord,
-  options: { top?: number; scope?: 'public' | 'all'; terms?: readonly string[] } = {},
+  records: readonly SimilarCandidateRecord[],
+  options: FindSimilarOptions & {
+    targetModule?: string | null;
+    targetOwnership?: SurfaceOwnership;
+  } = {},
 ): SimilarityCandidate[] {
-  const tokens = options.terms ?? splitIdentifier(target.name);
-  const candidates = context
-    .listCandidates(tokens)
-    .filter((candidate) => candidate.symbolId !== target.symbolId);
-  const targetModule = context.moduleOf(target.path);
-  const scored: SimilarityCandidate[] = [];
-  for (const candidate of candidates) {
-    if (options.scope === 'public' && !candidate.isPublic) continue;
-    const module = context.moduleOf(candidate.path);
-    const result = scoreCandidate(target, candidate, targetModule, module);
-    if (result.score < 0.55) continue;
-    scored.push(result);
+  const minScore = options.minScore ?? 0;
+  const ownershipOf = ownershipResolver(options);
+  const seen = new Set<string>();
+  const best = new Map<string, SimilarityCandidate>();
+  for (const record of records) {
+    const candidate = record.symbol;
+    if (candidate.symbolId === target.symbolId || seen.has(candidate.symbolId)) continue;
+    seen.add(candidate.symbolId);
+    const candidateOwnership = ownershipOf(candidate);
+    if (options.scope === 'public' && candidateOwnership !== 'public') continue;
+    const result = scoreCandidate(target, candidate, options.targetModule ?? null, record.module, {
+      target: options.targetOwnership ?? ownershipOf(target),
+      candidate: candidateOwnership,
+    });
+    if (result.score <= minScore) continue;
+    best.set(result.candidate.symbolId, result);
   }
-  scored.sort(
+  const scored = [...best.values()].sort(
     (left, right) =>
       right.score - left.score ||
       left.candidate.name.localeCompare(right.candidate.name) ||
       left.location.path.localeCompare(right.location.path) ||
       left.candidate.symbolId.localeCompare(right.candidate.symbolId),
   );
-  return scored.slice(0, Math.min(Math.max(options.top ?? 10, 1), 50));
+  if (options.top === undefined) return scored;
+  return scored.slice(0, Math.min(Math.max(options.top, 1), 50));
+}
+
+export function findSimilar(
+  store: ReadStore,
+  context: SimilarityContext,
+  target: SymbolRecord,
+  options: FindSimilarOptions = {},
+): SimilarityCandidate[] {
+  void store;
+  const tokens = options.terms ?? splitIdentifier(target.name);
+  const ownershipOf = ownershipResolver(options);
+  const records: SimilarCandidateRecord[] = [];
+  const seen = new Set<string>();
+  for (const candidate of context.listCandidates(tokens)) {
+    if (candidate.symbolId === target.symbolId || seen.has(candidate.symbolId)) continue;
+    seen.add(candidate.symbolId);
+    records.push({ symbol: candidate, module: context.moduleOf(candidate.path) });
+  }
+  return rankSimilarCandidates(target, records, {
+    ...options,
+    targetModule: context.moduleOf(target.path),
+    targetOwnership: ownershipOf(target),
+  });
 }
 
 export interface ExtractedNames {

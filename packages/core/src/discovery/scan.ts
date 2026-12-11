@@ -126,12 +126,23 @@ function readScannedFile(
   void seen;
 }
 
+/**
+ * Ignore/include evaluation for tsconfig-listed files (ANX-A05).
+ *
+ * The one documented base is **root-relative**: `roots.<rootId>.ignore/include`
+ * rules are interpreted against the root being scanned, matching the
+ * directory-walk branch (`scanAuxFiles` / fallback walk) and the docs/05 5.8.1
+ * example (`roots.ui.include: ["dist/types/**"]`). Evaluating tsconfig entries
+ * project-relative (the pre-fix behavior) made that rule match Vue/style files
+ * but never `.ts`/`.tsx`/`.d.ts` in a nested root. Files outside the root are
+ * rejected by `realpathInside` below, so a `../` match here never indexes them.
+ */
 function shouldSkipFile(
   fileName: string,
-  projectRoot: string,
+  rootAbs: string,
   ignore: IgnoreMatcher,
 ): { skip: boolean; ignored: boolean } {
-  const relative = toPosix(path.relative(projectRoot, path.resolve(fileName)));
+  const relative = toPosix(path.relative(rootAbs, path.resolve(fileName)));
   if (relative.startsWith('..') || path.isAbsolute(relative)) {
     return { skip: true, ignored: false };
   }
@@ -249,7 +260,7 @@ export function scanFiles(options: ScanOptions): ScanResult {
         });
         continue;
       }
-      const skip = shouldSkipFile(absolutePath, projectRootAbs, ignore);
+      const skip = shouldSkipFile(absolutePath, absoluteRoot, ignore);
       if (skip.skip) {
         if (skip.ignored) result.filesIgnored += 1;
         continue;

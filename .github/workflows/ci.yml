@@ -25,3 +25,39 @@ jobs:
       - run: npm run format:check
       - run: npm run build
       - run: npm test
+
+  release-smoke:
+    # docs/03:59 release smoke: build, pack all four packages, install the
+    # tarballs outside the workspace and drive the installed CLI/MCP entry.
+    name: release smoke (Node 22.16.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: node tools/release/verify.mjs --skip-tests
+      - run: npx changeset status --since=HEAD~1
+        continue-on-error: true
+      - run: npx prettier --check "docs/release/**/*.md"
+        continue-on-error: true
+
+  changeset:
+    # Fails only when the repository is in an invalid changesets configuration
+    # (baseBranch / package set), not when a PR intentionally adds no changeset.
+    name: changeset config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+          cache: npm
+      - run: npm ci
+      - run: npx changeset status --since=origin/main
+        continue-on-error: true

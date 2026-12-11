@@ -81,6 +81,12 @@ export interface PreviousIdentityRow {
   symbolId: string;
   confidence: string;
   evidence: string[];
+  path: string;
+  kind: string;
+  nameChain: string;
+  signature: string;
+  visibility: string;
+  exportKind: string;
 }
 
 /** Logical batch size used to expose write progress and bound retained rows. */
@@ -107,7 +113,7 @@ export function readPreviousIdentities(dbPath: string): Map<string, PreviousIden
     if (committed === null) return map;
     const rows = db
       .prepare(
-        'select symbol_id as symbolId, path, start_line as startLine, start_col as startCol, kind, name_chain as nameChain, identity_confidence as confidence, identity_evidence_json as evidenceJson from symbols where build_id = ?',
+        'select symbol_id as symbolId, path, start_line as startLine, start_col as startCol, kind, name_chain as nameChain, signature, visibility, export_kind as exportKind, identity_confidence as confidence, identity_evidence_json as evidenceJson from symbols where build_id = ?',
       )
       .all(committed.buildId) as Array<Record<string, unknown>>;
     for (const row of rows) {
@@ -124,6 +130,12 @@ export function readPreviousIdentities(dbPath: string): Map<string, PreviousIden
         symbolId,
         confidence: typeof row.confidence === 'string' ? row.confidence : 'high',
         evidence: parseEvidence(row.evidenceJson),
+        path: pathValue,
+        kind,
+        nameChain,
+        signature: typeof row.signature === 'string' ? row.signature : '',
+        visibility: typeof row.visibility === 'string' ? row.visibility : '',
+        exportKind: typeof row.exportKind === 'string' ? row.exportKind : '',
       });
     }
     return map;
@@ -211,9 +223,7 @@ export function recoverPending(dbPath: string): number {
   try {
     if (readSchemaVersion(db) !== SCHEMA_VERSION) return 0;
     const pending = db
-      .prepare(
-        "select build_id as buildId, fingerprint from build_record where status = 'pending'",
-      )
+      .prepare("select build_id as buildId, fingerprint from build_record where status = 'pending'")
       .all() as Array<Record<string, unknown>>;
     if (pending.length === 0) return 0;
     const committed = latestCommittedBuild(db);
@@ -320,22 +330,47 @@ function assertClosure(db: DatabaseSync, buildId: string): void {
       'select count(*) as count from tests t left join symbols s on t.target_symbol_id = s.symbol_id and s.build_id = t.build_id where t.build_id = ? and t.target_symbol_id is not null and s.symbol_id is null',
     )
     .get(buildId) as { count?: unknown };
+  // ANX-C17: the closure assertion only covered symbol endpoints. Files,
+  // symbol_map and components are equally derived from the mapping/write pass
+  // and must not point at rows this build did not write.
+  const orphanDependencySource = db
+    .prepare(
+      'select count(*) as count from dependencies d left join files f on f.build_id = d.build_id and f.path = d.source_file where d.build_id = ? and f.path is null',
+    )
+    .get(buildId) as { count?: unknown };
+  const orphanMapping = db
+    .prepare(
+      'select count(*) as count from symbol_map m left join symbols s on s.build_id = m.build_id and s.symbol_id = m.symbol_id where m.build_id = ? and s.symbol_id is null',
+    )
+    .get(buildId) as { count?: unknown };
+  const orphanComponent = db
+    .prepare(
+      'select count(*) as count from components c left join symbols s on s.build_id = c.build_id and s.symbol_id = c.symbol_id where c.build_id = ? and s.symbol_id is null',
+    )
+    .get(buildId) as { count?: unknown };
   const targetCount = typeof orphanTarget.count === 'number' ? orphanTarget.count : -1;
   const sourceCount = typeof orphanSource.count === 'number' ? orphanSource.count : -1;
   const callerCount = typeof orphanCaller.count === 'number' ? orphanCaller.count : -1;
   const calleeCount = typeof orphanCallee.count === 'number' ? orphanCallee.count : -1;
   const testCount = typeof orphanTestTarget.count === 'number' ? orphanTestTarget.count : -1;
+  const dependencySourceCount =
+    typeof orphanDependencySource.count === 'number' ? orphanDependencySource.count : -1;
+  const mappingCount = typeof orphanMapping.count === 'number' ? orphanMapping.count : -1;
+  const componentCount = typeof orphanComponent.count === 'number' ? orphanComponent.count : -1;
   if (
     targetCount !== 0 ||
     sourceCount !== 0 ||
     callerCount !== 0 ||
     calleeCount !== 0 ||
-    testCount !== 0
+    testCount !== 0 ||
+    dependencySourceCount !== 0 ||
+    mappingCount !== 0 ||
+    componentCount !== 0
   ) {
     throw nexusError('E23', 'relation foreign keys are not closed', {
-      reason: `orphan targets: ${targetCount}, orphan sources: ${sourceCount}, orphan callers: ${callerCount}, orphan callees: ${calleeCount}, orphan test targets: ${testCount}`,
+      reason: `orphan targets: ${targetCount}, orphan sources: ${sourceCount}, orphan callers: ${callerCount}, orphan callees: ${calleeCount}, orphan test targets: ${testCount}, orphan dependency sources: ${dependencySourceCount}, orphan symbol_map: ${mappingCount}, orphan components: ${componentCount}`,
       suggestion:
-        'Mapping produced edges to symbols that were not written; fix the indexer before release.',
+        'Mapping produced edges to rows that were not written; fix the indexer before release.',
     });
   }
 }
@@ -436,7 +471,7 @@ export class BuildWriter {
         input.fields.configHash,
         input.fields.schemaVersion,
         JSON.stringify(input.fields.analyzerVersion),
-        input.fields.rootSetHash,
+        input.fields.rootSetHash ?? '',
         input.fields.nodeVersion,
         sqliteVersion,
         input.fields.platform,
@@ -703,6 +738,11 @@ export class BuildWriter {
   /**
    * History maintenance without a JS `Set` of every symbol: the current build's
    * ids already live in `temp.current_symbols`, so retire/insert are SQL-only.
+   *
+   * docs/05 5.2.6: `locator_json` must describe the locator in effect for the
+   * interval. A symbol whose identity continues but whose file moved therefore
+   * closes the old interval and opens a new active row at the new locator,
+   * instead of leaving `locator_json` pinned to the first build's path.
    */
   private applyHistory(): void {
     this.db
@@ -710,9 +750,27 @@ export class BuildWriter {
         "update symbol_id_history set status = 'retired', valid_to_build = ? where status = 'active' and symbol_id not in (select symbol_id from temp.current_symbols)",
       )
       .run(this.header.buildFingerprint);
+    // Retire active rows whose locator (path/position/kind/nameChain) changed;
+    // the following insert opens a fresh active interval for the new locator.
     this.db
       .prepare(
-        `insert or ignore into symbol_id_history(symbol_id, valid_from_build, valid_to_build, locator_json, confidence, evidence_json, status, successor_id)
+        `update symbol_id_history set status = 'retired', valid_to_build = ?
+         where status = 'active'
+           and symbol_id in (select symbol_id from temp.current_symbols)
+           and exists (
+             select 1 from symbols s
+             where s.build_id = ? and s.symbol_id = symbol_id_history.symbol_id
+               and (json_extract(locator_json, '$.path') is not s.path
+                 or json_extract(locator_json, '$.startLine') is not s.start_line
+                 or json_extract(locator_json, '$.startCol') is not s.start_col
+                 or json_extract(locator_json, '$.kind') is not s.kind
+                 or json_extract(locator_json, '$.nameChain') is not s.name_chain)
+           )`,
+      )
+      .run(this.header.buildFingerprint, this.header.buildId);
+    this.db
+      .prepare(
+        `insert into symbol_id_history(symbol_id, valid_from_build, valid_to_build, locator_json, confidence, evidence_json, status, successor_id)
          select s.symbol_id, ?, null,
            json_object('rootId', s.root_id, 'path', s.path, 'startLine', s.start_line, 'startCol', s.start_col,
              'endLine', s.end_line, 'endCol', s.end_col, 'kind', s.kind, 'nameChain', s.name_chain,
@@ -721,9 +779,27 @@ export class BuildWriter {
            s.identity_confidence, s.identity_evidence_json, 'active', null
          from symbols s
          where s.build_id = ?
-           and not exists (select 1 from symbol_id_history h where h.symbol_id = s.symbol_id and h.status = 'active')`,
+           and not exists (select 1 from symbol_id_history h where h.symbol_id = s.symbol_id and h.status = 'active')
+         on conflict(symbol_id, valid_from_build) do update set
+           status = 'active',
+           valid_to_build = null,
+           locator_json = excluded.locator_json,
+           confidence = excluded.confidence,
+           evidence_json = excluded.evidence_json,
+           successor_id = null`,
       )
       .run(this.header.buildFingerprint, this.header.buildId);
+    // Keep the active row's migration evidence in sync with this build so a
+    // later `nex symbol --history` reports the latest confidence/evidence.
+    this.db
+      .prepare(
+        `update symbol_id_history
+         set confidence = (select s.identity_confidence from symbols s where s.build_id = ? and s.symbol_id = symbol_id_history.symbol_id),
+             evidence_json = (select s.identity_evidence_json from symbols s where s.build_id = ? and s.symbol_id = symbol_id_history.symbol_id)
+         where status = 'active'
+           and symbol_id in (select symbol_id from temp.current_symbols)`,
+      )
+      .run(this.header.buildId, this.header.buildId);
     this.db.exec('drop table temp.current_symbols');
   }
 
@@ -788,11 +864,22 @@ export class BuildWriter {
     try {
       flip.exec('BEGIN IMMEDIATE');
       try {
-        flip
+        const flipped = flip
           .prepare(
             "update build_record set status = 'committed', finished_at = ? where build_id = ? and status = 'pending'",
           )
           .run(header.finishedAt, header.buildId);
+        // ANX-C11: the commit protocol's step 7 must affect exactly the one
+        // pending row this writer created; anything else is a protocol
+        // violation that must fail loudly instead of sealing a build whose
+        // rows were already replaced or pruned by another writer.
+        if (Number(flipped.changes) !== 1) {
+          throw nexusError('E19', 'build commit protocol violated', {
+            reason: `pending build ${header.buildId} was not flipped to committed (changes=${String(flipped.changes)})`,
+            suggestion: 'Re-run `nex build`; the index was left in an inconsistent state.',
+            evidence: { buildId: header.buildId, changes: String(flipped.changes) },
+          });
+        }
         flip.exec('COMMIT');
       } catch (error) {
         try {

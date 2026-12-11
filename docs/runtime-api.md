@@ -15,7 +15,7 @@
 | API | 项目用途 | 最低版本 | 状态 | 依据 |
 |---|---|---|---|---|
 | `node:sqlite`（`DatabaseSync` / `StatementSync` / `timeout`） | 唯一权威存储驱动；禁止第三方 SQLite 驱动 | **22.16.0** | **已验证：Phase 00 G6 + Phase 01 产品链路（22.16.0 / 24.22.2）** | 2.2、5.6；22.13 起免 `--experimental-sqlite`，22.16 起提供 `busy-timeout` |
-| `util.styleText` | pretty 输出层的终端装饰，零依赖 | 22.16.0（由最低运行环境保证） | **已验证：Phase 00 G6；Phase 01 CLI 使用** | 3.1 第 8 条、15.7 |
+| `util.styleText` | 终端颜色装饰（**1.0.0 实现未使用**：CLI 自带 `style.ts` 做 ANSI 装饰，避免把颜色策略耦合到 Node API；该项仅登记为允许使用的运行时能力） | 22.16.0（由最低运行环境保证） | 登记能力，当前无调用点（ANX-G09） | 3.1 第 8 条、15.7 |
 | `fs.watch`（递归监听） | MCP watch 模式的文件变化信号 | 22.16.0（由最低运行环境保证） | **已验证：Phase 00 G6（Windows 递归监听）；Phase 07 watch 测试** | 14.1.2、12.4.3 |
 | `AbortSignal.timeout` | 命令/任务超时与取消传播 | 22.16.0（由最低运行环境保证） | **已验证：Phase 00 G6；Phase 07 refresh 超时** | 18.4、5.10.3、14.1.1 |
 | `process.availableMemory()` | 动态内存预算的可用内存探测（替代固定 900 MB 默认） | **22.16.0** | **已验证：Phase 07 调度器单测与本机 22.16.0** | 5.10.3、Phase 07 D3 |

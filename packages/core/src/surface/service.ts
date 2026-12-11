@@ -4,7 +4,9 @@ import path from 'node:path';
 
 import type { LoadedConfig } from '../config/load.js';
 import type { NexusConfig } from '../config/schema.js';
+import type { StalenessState } from '../model.js';
 import { nexusError } from '../errors.js';
+import { verifyFreshness } from '../status.js';
 import { sha256Base32 } from '../util/hash.js';
 import { relativePosix } from '../util/paths.js';
 import { stableStringify } from '../util/stable-json.js';
@@ -18,6 +20,7 @@ import type {
   SurfaceEntry,
   SurfaceInternalRecord,
   SurfaceOpaqueRecord,
+  SurfaceOwnership,
   SurfaceRootSnapshot,
   SurfaceSnapshot,
 } from './types.js';
@@ -25,6 +28,13 @@ import type {
 export interface SurfaceLookup {
   entriesBySymbolId: ReadonlyMap<string, SurfaceEntry[]>;
   internalBySymbolId: ReadonlyMap<string, SurfaceInternalRecord>;
+}
+
+/** Surface ownership for one symbol (ANX-D17: never use `symbol.isPublic`). */
+export function surfaceOwnershipOf(lookup: SurfaceLookup, symbolId: string): SurfaceOwnership {
+  if (lookup.entriesBySymbolId.has(symbolId)) return 'public';
+  if (lookup.internalBySymbolId.has(symbolId)) return 'internal';
+  return 'unknown';
 }
 
 export function buildSurfaceLookup(surface: SurfaceRootSnapshot | null): SurfaceLookup {
@@ -211,7 +221,9 @@ export function writeBaselineSnapshot(
   const mergedRootIds = [
     ...new Set([
       ...Object.keys(snapshot.roots),
-      ...(options.rootId !== undefined && options.rootId !== null ? Object.keys(previousRoots) : []),
+      ...(options.rootId !== undefined && options.rootId !== null
+        ? Object.keys(previousRoots)
+        : []),
     ]),
   ].sort();
   for (const rootId of mergedRootIds) {
@@ -278,6 +290,43 @@ export interface DiffResult {
   diff: SurfaceDiff;
   baseline: SurfaceBaseline;
   baseLabel: string;
+}
+
+const STALENESS_SEVERITY: Record<StalenessState, number> = {
+  fresh: 0,
+  dirty: 1,
+  indexing: 2,
+  stale: 3,
+  failed: 4,
+};
+
+/**
+ * Freshness of the `.nexus` Surface relative to the working tree (ANX-D09).
+ * A diff over a stale surface must never be presented as a green gate result.
+ */
+function surfaceFreshness(
+  projectRoot: string,
+  surfaceRootIds: readonly string[],
+  loadedConfig: LoadedConfig | null,
+): { staleness: StalenessState; reasons: string[] } {
+  let worst: StalenessState = 'fresh';
+  const reasons: string[] = [];
+  for (const rootId of surfaceRootIds) {
+    const manifest: RootManifest | null = readManifest(
+      path.join(rootDirectory(projectRoot, rootId), 'manifest.json'),
+    ).manifest;
+    if (manifest === null) {
+      worst = 'failed';
+      reasons.push(`root ${rootId}: manifest.json is missing`);
+      continue;
+    }
+    const freshness = verifyFreshness({ projectRoot, manifest, loadedConfig });
+    if (STALENESS_SEVERITY[freshness.staleness] > STALENESS_SEVERITY[worst]) {
+      worst = freshness.staleness;
+    }
+    for (const reason of freshness.reasons) reasons.push(`root ${rootId}: ${reason}`);
+  }
+  return { staleness: worst, reasons: [...new Set(reasons)].sort() };
 }
 
 export function diffCurrentSurface(options: DiffOptions): DiffResult {
@@ -373,13 +422,39 @@ export function diffCurrentSurface(options: DiffOptions): DiffResult {
           ...baseline,
           roots:
             baseline.roots[options.rootId] !== undefined
-              ? { [options.rootId]: baseline.roots[options.rootId] as (typeof baseline.roots)[string] }
+              ? {
+                  [options.rootId]: baseline.roots[
+                    options.rootId
+                  ] as (typeof baseline.roots)[string],
+                }
               : {},
         };
   const diff = diffSnapshots(current.snapshot, comparisonBaseline);
   diff.base = baseLabel;
+  // ANX-D09: `current` is the last build's surface.json, not the working tree.
+  // Report freshness and warn loudly instead of silently returning a green diff.
+  const freshness = surfaceFreshness(
+    projectRoot,
+    Object.keys(current.snapshot.roots),
+    options.loadedConfig ?? null,
+  );
+  diff.staleness = freshness.staleness;
+  diff.staleReason = freshness.reasons.length > 0 ? freshness.reasons.join('; ') : null;
   diff.warnings = [...current.warnings, ...diff.warnings];
+  if (freshness.staleness !== 'fresh') {
+    diff.warnings.push({
+      code: 'E13',
+      message: `api-diff: workspace has unindexed changes (staleness=${freshness.staleness}${
+        freshness.reasons.length > 0 ? `; ${freshness.reasons.slice(0, 5).join('; ')}` : ''
+      }); this diff describes the last build's Surface, not the current working tree — run \`nex build\` (or \`nex update\`) before trusting a green result`,
+      severity: 'warning',
+    });
+    diff.notes.push(
+      'diff is not fresh: source changes after the last build are not part of the current Surface',
+    );
+  }
   diff.notes = [
+    ...diff.notes,
     'api-diff only compares public Surface entries plus the exported internal layer.',
     'Symbols outside the indexed root are not part of the comparison.',
   ];

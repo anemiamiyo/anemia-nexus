@@ -1,8 +1,11 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "rootDir": "src",
-    "outDir": "dist"
+    "baseUrl": ".",
+    "paths": {
+      "anemia-core": ["../core/src/index.ts"],
+      "anemia-mcp": ["../mcp/src/index.ts"]
+    }
   },
-  "include": ["src"]
+  "include": ["src", "../core/src/types/*.d.ts"]
 }

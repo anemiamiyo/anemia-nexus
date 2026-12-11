@@ -1,6 +1,48 @@
 # Changelog
 
-## Unreleased — 2026-12-10（窄快路径实验开关、默认全 root、文档清理）
+## 1.0.0 — 2026-12-11（正式版；审计阻断项修复）
+
+### 正式版（1.0.0）
+
+> 本轮完成 1.0.0 版本化、打包与发布门禁验证；真实 `npm publish` 未执行。
+
+- 4 个包移除 `private`，版本统一为 `1.0.0`：`anemia-core`、`anemia-cli`、`anemia-mcp`、`anemia-adapter-vue`。
+- tarball 包含 `LICENSE`、`NOTICE`、`README.md` 与 repository/homepage/bugs 元数据；`anemia-cli` 的 `exports` 拆出无副作用的库入口（`dist/index.js`），`bin` 仍指向 `dist/main.js`，`import('anemia-cli')` 不再执行 CLI。
+- changeset `baseBranch` 改为 `main`；release verify 覆盖 `anemia-cli`；CI 新增 release smoke 与 changeset 配置检查；包级 `typecheck` 不再依赖根 tsconfig。
+
+### 身份与确定性（审计 A03/A04）
+
+- `symbolId` 改为纯确定性计算（`rootId + kind + nameChain + structuralFingerprint`），不再从上一构建 locator 继承；增量与从零全量对同一源码产生相同 ID（12.2）。
+- 实现证据制 `identityConfidence`：E2/E3/E4/E5 采集、`low`/歧义输出 `identityLowConfidence`/`identityAmbiguous`、置信度粘性；`SymbolIdHistory` 在文件移动时关闭旧 locator 区间并以新 locator 开启 active 区间。
+- 枚举成员建模为枚举的非导出成员声明，`Color.Red` 引用从 `dynamic-unresolved` 变为 `certain`。
+- `verifyIncrementalEquivalence` 新增 `compareIdentityMetadata`：同历史严格比较，无历史从零孪生只排除历史相关元数据；新增真实"就地签名修改"回归。
+- 构建指纹新增 `packageHash`/`ignoreHash`/`projectorVersion`/`compilerSfcVersion`，`ANALYZER_VERSION` 扩展 Vue 投影器与 SFC 编译器版本；`rootSetHash` 不再进入 per-root 指纹。
+
+### API 差分（审计 D03）
+
+- `api-diff` 改为结构化签名比较：参数重排、参数删除、必填参数新增、参数类型收窄、返回类型收窄、泛型约束收紧 → `breaking`；可选参数/重载/类型放宽 → `additive`；只有无法证明方向时才 `ambiguous`。新增 10 项分级回归。
+
+### 安全（审计 F02）
+
+- MCP `content` 文本统一消毒：移除 ANSI/ESC 与 C0/C1 控制符，单行字段转义换行，context excerpt 逐行消毒并加前缀；`status` 的 root 对照 `status.roots` 校验（未知 root → E16 warning，不回显为 activeRoot）。
+- MCP 输出契约补齐：`format` wire enum、`mode` 首行、`refresh roots`、`watchError`、`coverage.fileCoverage/unresolvedRate`、required 字段、content budget；`--watch` stdin EOF 退出；noop refresh 不重写 workspace；read-only WAL 限制显式披露。
+
+### CLI / 查询 / 审计
+
+- CLI：早期错误遵守 `--format json`；EPIPE 静默退出；`--cursor` 仅 `context` 消费；`status --root/--roots` 校验 E16；strict 数值解析；`--output-file` 错误码与相对路径；`--width` 折行；子目录 `-v` 保留指纹；`status.buildFingerprint` 真实；dist 入口不再打印 SQLite ExperimentalWarning。
+- 查询/审计：context/similar 真实分页与 `nextCursor`；E05 区分 `not-found`/`not-covered`/`analysis-failed`/`stale`；Surface 差分输出 `staleness`/`staleReason`；postflight 合并未跟踪文件；依赖读取显式截断；多 root 文档合并；search 命中带 `match`/`score`。
+- 存储/恢复：corrupt/invalid/retryable 分类并由 build 消费（E07/E19/E08/E22/E10）；锁 owner 原子写与无 owner 回收；同 pid 活标记与活构建标记不被误删；`.nexus/tmp` 只清过期 token；原子写 `.tmp` 残留清理；历史回退用 upsert 补齐 active 行；关系闭包断言扩展到依赖源、symbol_map 与 components；schema 不匹配返回 E06。
+- 配置：`style.html: true`、`vue.typeResolver` 非空、`references --depth` 等未实现字段/参数显式拒绝；`roots.<id>.include` 按文档生效；嵌套 root 的 ignore/include 统一 root 相对基准；指纹/`ANALYZER_VERSION` 升级触发全局重建。
+- Vue/图谱：Vue 投影版本进入指纹；运行时对象语法与 Options API props/emits/slots 显式解析或降级；`__VLS_` 双判；`.vue` 脚本跨 root 解析与 ts-ast 对齐；样式多扩展名两阶段解析；shadow engine ref 去随机 token；盲区 reason 注册表补齐 docs/08 §8.2 条目。
+
+### 文档与门禁
+
+- 规范同步：`docs/05`（5.2.2/5.2.4/5.2.5/5.2.6/5.11）、`docs/06` §6.4、`docs/11`、`docs/12` §12.2.1、`docs/14` §14.4、`docs/24` §24.2/§24.4/§24.6、`docs/runtime-api.md`。
+- 新增 `docs/release/1.0.0.md` 与 `docs/release/publishing.md`；发布前审计的过程材料已从工作区移除，结论保留在本文件与 1.0.0 验证记录中。
+- dogfood 门禁在干净 clone 缺失本地夹具时自动生成等价合成夹具（`--synthetic` 可强制）；release verify 增加 `anemia-cli` 库入口检查。
+
+
+## 1.0.0 候选期 — 2026-12-10（窄快路径实验开关、默认全 root、文档清理）
 
 ### 新增
 
@@ -22,7 +64,7 @@
 ### 测试与文档
 
 - 新增 `fixtures/F21-file-fastpath`、`fixtures/F22-vue-script-fastpath` 与 `packages/core/test/fastpath.test.ts`（判定器 44 项）、`fastpath-cache.test.ts`（8 项）、`fastpath-integration.test.ts`（15 项，含 12.2 十项等价、配置开关、取消、多 root、默认关闭对照）。
-- 新增 `tools/perf/fastpath.mjs`；`docs/24-implementation-status.md` §24.4 第 16 条与 §24.5 登记；新增 `docs/phase-09-file-fastpath-report.md`。
+- 新增 `tools/perf/fastpath.mjs`；`docs/24-implementation-status.md` §24.4 第 16 条与 §24.5 登记。实施报告属于过程材料，不再保留在工作区，需要时从 git 历史取回。
 - 删除不再保留的验证产物与过时文档：`phase00/`、`.nexus/debug/`、`.nexus/test-tmp/`、`docs/perf/`、`docs/phase-08-multi-root-parallel-build-report.md`、`docs/architecture-issue-report-2026-12-10.md`、`docs/release/0.1.0-preview.md`；结论保留在 `docs/24` 与 git 历史。
 
 ### 修复（发版前，2026-12-10）
@@ -128,4 +170,4 @@
 
 ## 0.0.0 — 2026-11-13
 
-初始开发基线：Phase 00–07 的索引、Surface、关系图、影响分析、增量、MCP 与发布验证记录。详见 [`docs/release/0.0.0.md`](docs/release/0.0.0.md)。
+初始开发基线：Phase 00–07 的索引、Surface、关系图、影响分析、增量、MCP 与发布验证记录（详细过程记录见 git 历史）。

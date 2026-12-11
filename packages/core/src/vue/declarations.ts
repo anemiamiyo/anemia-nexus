@@ -21,6 +21,24 @@ export interface GeneratedAnchor {
   nameCol: number;
 }
 
+/**
+ * Canonical, position-independent key for a boundary import binding
+ * (docs/08-relations.md §8.4.2: "同一 module + imported 的边界绑定合并为一个
+ * 规范符号"). The value contains no path/line/column, so it is stable across
+ * file renames and line shifts.
+ *
+ * ANX-A14: identity assignment currently lives in `index/mapping.ts`, which
+ * derives the queryable import-binding id from an anonymous position anchor
+ * (path + line + column). Fixing that needs the canonical id to be minted in
+ * `assignIdentities` (mapping.ts/symbol-id.ts are outside this round's write
+ * scope). This key is the canonical value that fix must consume; until then the
+ * Vue layer at least records it in `identityEvidence` so consumers can tell a
+ * boundary alias apart and so the future migration has one source of truth.
+ */
+export function canonicalImportAliasKey(module: string, imported: string): string {
+  return `${module}\u0000${imported}`;
+}
+
 export interface VueImportAlias {
   /** Module specifier as written, e.g. `anemia-ui` or `./components/ChildCard.vue`. */
   module: string;
@@ -32,6 +50,8 @@ export interface VueImportAlias {
    * (cross-root / node_modules) target.
    */
   targetPath: string | null;
+  /** Position-independent boundary identity (`canonicalImportAliasKey`). */
+  boundaryKey: string;
 }
 
 export interface VueDeclaration extends DeclarationRecord {
@@ -98,8 +118,32 @@ function hasModifier(node: ts.Node, flag: ts.ModifierFlags): boolean {
   return (ts.getCombinedModifierFlags(node as ts.Declaration) & flag) !== 0;
 }
 
+/**
+ * Compiler macros are never user symbols (they are erased by SFC compilation).
+ */
+function isCompilerMacro(name: string): boolean {
+  return MACROS.has(name);
+}
+
 function isInternalName(name: string): boolean {
-  return name.startsWith('__VLS_') || MACROS.has(name);
+  return name.startsWith('__VLS_');
+}
+
+/**
+ * ANX-B08 / docs/04 §4.1.2 rule 1: a name is generated-only when it both
+ * matches the `__VLS_` prefix **and** its generated range cannot be mapped back
+ * to `.vue` source. Filtering by name alone drops real user declarations such
+ * as `const __VLS_User = 1`. Macros are a separate, always-generated class.
+ */
+function isGeneratedOnly(
+  projection: VueProjection,
+  sf: ts.SourceFile,
+  name: string,
+  node: ts.Node,
+): boolean {
+  if (isCompilerMacro(name)) return true;
+  if (!isInternalName(name)) return false;
+  return mapRange(projection, node.getStart(sf), node.getEnd()) === null;
 }
 
 function shadowAnchor(
@@ -406,6 +450,166 @@ function collectSlots(
   return slots;
 }
 
+/**
+ * ANX-B04: runtime object syntax (`defineProps({ msg: String })`,
+ * `defineEmits(['done'])`, `defineSlots({...})`) and Options API
+ * (`export default defineComponent({ props, emits })`) are legal Vue 3
+ * declarations that the type-argument path cannot see. A statically readable
+ * object/array is extracted here; the names are real, the type information is
+ * runtime-only, so every prop is recorded as resolved:false with an explicit
+ * reason instead of reporting an empty, falsely-certain 0/0 coverage.
+ */
+function objectElementName(node: ts.ObjectLiteralElementLike): string | null {
+  if (node.name === undefined) return null;
+  if (
+    ts.isIdentifier(node.name) ||
+    ts.isStringLiteral(node.name) ||
+    ts.isNumericLiteral(node.name)
+  ) {
+    return node.name.text;
+  }
+  return null;
+}
+
+function objectPropertyNamed(
+  object: ts.ObjectLiteralExpression,
+  name: string,
+): ts.ObjectLiteralElementLike | null {
+  for (const property of object.properties) {
+    if (objectElementName(property) === name) return property;
+  }
+  return null;
+}
+
+function runtimePropsFromObject(
+  sf: ts.SourceFile,
+  object: ts.ObjectLiteralExpression,
+  reason: string,
+): ComponentProp[] {
+  const props: ComponentProp[] = [];
+  for (const property of object.properties) {
+    const name = objectElementName(property);
+    if (name === null) continue;
+    let required = false;
+    let typeText = 'runtime';
+    if (ts.isPropertyAssignment(property)) {
+      const value = property.initializer;
+      if (ts.isObjectLiteralExpression(value)) {
+        const typeProperty = objectPropertyNamed(value, 'type');
+        if (typeProperty !== null && ts.isPropertyAssignment(typeProperty)) {
+          typeText = typeProperty.initializer.getText(sf);
+        }
+        const requiredProperty = objectPropertyNamed(value, 'required');
+        if (
+          requiredProperty !== null &&
+          ts.isPropertyAssignment(requiredProperty) &&
+          requiredProperty.initializer.kind === ts.SyntaxKind.TrueKeyword
+        ) {
+          required = true;
+        }
+      } else {
+        typeText = value.getText(sf);
+      }
+    }
+    props.push({ name, typeText, required, resolved: false, reason });
+  }
+  props.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+  return props;
+}
+
+function collectRuntimeProps(call: DefineCall): ComponentProp[] {
+  const argument = call.call.arguments[0];
+  if (argument === undefined || !ts.isObjectLiteralExpression(argument)) return [];
+  return runtimePropsFromObject(call.call.getSourceFile(), argument, 'runtime-props-syntax');
+}
+
+function runtimeEmitsFromValue(value: ts.Expression): ComponentEmit[] {
+  const names: string[] = [];
+  if (ts.isArrayLiteralExpression(value)) {
+    for (const element of value.elements) {
+      if (ts.isStringLiteralLike(element)) names.push(element.text);
+    }
+  } else if (ts.isObjectLiteralExpression(value)) {
+    for (const property of value.properties) {
+      const name = objectElementName(property);
+      if (name !== null) names.push(name);
+    }
+  }
+  return [...new Set(names)].sort().map((name) => ({ name, payloadType: 'runtime-declaration' }));
+}
+
+function collectRuntimeEmits(call: DefineCall): ComponentEmit[] {
+  const argument = call.call.arguments[0];
+  if (argument === undefined) return [];
+  return runtimeEmitsFromValue(argument);
+}
+
+function collectRuntimeSlots(call: DefineCall): ComponentSlot[] {
+  const argument = call.call.arguments[0];
+  if (argument === undefined || !ts.isObjectLiteralExpression(argument)) return [];
+  const slots: ComponentSlot[] = [];
+  for (const property of argument.properties) {
+    const name = objectElementName(property);
+    if (name === null) continue;
+    slots.push({
+      name,
+      paramsType: 'runtime-declaration',
+      resolved: false,
+      reason: 'runtime-slots-syntax',
+    });
+  }
+  slots.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+  return slots;
+}
+
+/** Options API component object (`defineComponent({...})` / `export default {...}`). */
+function findOptionsApiObject(sf: ts.SourceFile): ts.ObjectLiteralExpression | null {
+  let found: ts.ObjectLiteralExpression | null = null;
+  const stack: ts.Node[] = [sf];
+  while (stack.length > 0) {
+    const node = stack.pop() as ts.Node;
+    if (found === null) {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        (node.expression.text === 'defineComponent' ||
+          node.expression.text === 'defineNuxtComponent') &&
+        node.arguments[0] !== undefined &&
+        ts.isObjectLiteralExpression(node.arguments[0])
+      ) {
+        found = node.arguments[0];
+      } else if (ts.isExportAssignment(node) && ts.isObjectLiteralExpression(node.expression)) {
+        found = node.expression;
+      }
+    }
+    for (let index = node.getChildCount() - 1; index >= 0; index -= 1) {
+      stack.push(node.getChildAt(index));
+    }
+  }
+  return found;
+}
+
+function collectOptionsApi(sf: ts.SourceFile): {
+  props: ComponentProp[];
+  emits: ComponentEmit[];
+} | null {
+  const object = findOptionsApiObject(sf);
+  if (object === null) return null;
+  const propsProperty = objectPropertyNamed(object, 'props');
+  const props =
+    propsProperty !== null && ts.isPropertyAssignment(propsProperty)
+      ? ts.isObjectLiteralExpression(propsProperty.initializer)
+        ? runtimePropsFromObject(sf, propsProperty.initializer, 'options-api')
+        : []
+      : [];
+  const emitsProperty = objectPropertyNamed(object, 'emits');
+  const emits =
+    emitsProperty !== null && ts.isPropertyAssignment(emitsProperty)
+      ? runtimeEmitsFromValue(emitsProperty.initializer)
+      : [];
+  return { props, emits };
+}
+
 function withDefaultsNames(sf: ts.SourceFile): Set<string> {
   const names = new Set<string>();
   const stack: ts.Node[] = [sf];
@@ -569,7 +773,12 @@ export function collectVueSymbols(options: CollectVueOptions): VueSymbolCollecti
     } catch {
       targetPath = null;
     }
-    return { module: moduleName, imported, targetPath };
+    return {
+      module: moduleName,
+      imported,
+      targetPath,
+      boundaryKey: canonicalImportAliasKey(moduleName, imported),
+    };
   };
 
   for (const projection of options.projections) {
@@ -588,9 +797,27 @@ export function collectVueSymbols(options: CollectVueOptions): VueSymbolCollecti
     const perFileFilteredStart = filteredInternal;
     const macros = findMacroCalls(sf);
     const defaulted = withDefaultsNames(sf);
-    const props = collectProps(projection, sf, checker, macros.get('defineProps'), defaulted);
-    const emits = collectEmits(projection, sf, checker, macros.get('defineEmits'));
-    const slots = collectSlots(projection, sf, checker, macros.get('defineSlots'));
+    const definePropsCall = macros.get('defineProps');
+    const defineEmitsCall = macros.get('defineEmits');
+    const defineSlotsCall = macros.get('defineSlots');
+    const optionsApi =
+      definePropsCall === undefined && defineEmitsCall === undefined ? collectOptionsApi(sf) : null;
+    const props =
+      definePropsCall === undefined
+        ? (optionsApi?.props ?? [])
+        : definePropsCall.typeArgument === null
+          ? collectRuntimeProps(definePropsCall)
+          : collectProps(projection, sf, checker, definePropsCall, defaulted);
+    const emits =
+      defineEmitsCall === undefined
+        ? (optionsApi?.emits ?? [])
+        : defineEmitsCall.typeArgument === null
+          ? collectRuntimeEmits(defineEmitsCall)
+          : collectEmits(projection, sf, checker, defineEmitsCall);
+    const slots =
+      defineSlotsCall !== undefined && defineSlotsCall.typeArgument === null
+        ? collectRuntimeSlots(defineSlotsCall)
+        : collectSlots(projection, sf, checker, defineSlotsCall);
 
     const add = (
       node: ts.Node,
@@ -604,7 +831,7 @@ export function collectVueSymbols(options: CollectVueOptions): VueSymbolCollecti
       structuralOverride?: string,
       importAlias?: VueImportAlias,
     ): void => {
-      if (isInternalName(name)) {
+      if (isGeneratedOnly(projection, sf, name, nameNode)) {
         filteredInternal += 1;
         return;
       }
@@ -627,7 +854,7 @@ export function collectVueSymbols(options: CollectVueOptions): VueSymbolCollecti
         ordinalCounters,
       });
       if (declaration === null) {
-        if (isInternalName(name)) filteredInternal += 1;
+        if (isGeneratedOnly(projection, sf, name, nameNode)) filteredInternal += 1;
         else unmappedDeclarations += 1;
       }
     };
@@ -641,7 +868,7 @@ export function collectVueSymbols(options: CollectVueOptions): VueSymbolCollecti
       const nameNode = member.name;
       if (nameNode === undefined) return;
       const name = ts.isIdentifier(nameNode) || ts.isStringLiteral(nameNode) ? nameNode.text : '';
-      if (name === '' || isInternalName(name)) return;
+      if (name === '' || isGeneratedOnly(projection, sf, name, nameNode)) return;
       const declaration = addDeclaration({
         projection,
         rootId: options.rootId,
@@ -851,7 +1078,10 @@ export function collectVueSymbols(options: CollectVueOptions): VueSymbolCollecti
       }
       if (ts.isTypeAliasDeclaration(node)) {
         add(node, node.name, node.name.text, 'type', container, containerLocator, false, true);
-        if (!isInternalName(node.name.text) && ts.isTypeLiteralNode(node.type)) {
+        if (
+          !isGeneratedOnly(projection, sf, node.name.text, node.name) &&
+          ts.isTypeLiteralNode(node.type)
+        ) {
           const chain = container === '' ? node.name.text : `${container}.${node.name.text}`;
           for (const member of node.type.members) {
             if (!ts.isPropertySignature(member) && !ts.isMethodSignature(member)) continue;
@@ -930,7 +1160,6 @@ export function collectVueSymbols(options: CollectVueOptions): VueSymbolCollecti
     };
     declarations.push(componentDeclaration);
     const unresolved = props.filter((prop) => !prop.resolved);
-    const defineProps = macros.get('defineProps');
     components.push({
       declaration: componentDeclaration,
       name: componentName,
@@ -946,8 +1175,17 @@ export function collectVueSymbols(options: CollectVueOptions): VueSymbolCollecti
           reason: prop.reason ?? 'unresolved-type',
         })),
       },
+      // ANX-B04: `source` stays honest about how props were obtained: typed
+      // macro, runtime object/array syntax, Options API (also runtime), or no
+      // declaration at all.
       source:
-        defineProps === undefined ? 'none' : defineProps.typeArgument !== null ? 'typed' : 'syntax',
+        definePropsCall !== undefined
+          ? definePropsCall.typeArgument !== null
+            ? 'typed'
+            : 'syntax'
+          : optionsApi !== null
+            ? 'syntax'
+            : 'none',
       analysisEngine: 'vue-language-core',
     });
     filteredInternalByFile.set(projection.path, filteredInternal - perFileFilteredStart);

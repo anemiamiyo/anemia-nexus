@@ -45,25 +45,168 @@ function surface(file) {
   return readJson(file);
 }
 
-async function main() {
-  if (!fs.existsSync(path.join(SOURCE, '.nexus', 'nexus.config.json'))) {
-    process.stderr.write(`dogfood fixture is missing: ${SOURCE}\n`);
-    process.exit(2);
+/**
+ * ANX-G11: `fixtures/local/anemia-ui` is a gitignored real project, so the
+ * dogfood gate failed on a clean clone. When it is absent we generate a small
+ * synthetic workspace with the same invariants (a nested component-library
+ * root with 200+ public entries, a Vue `<script>` dependency and a sibling
+ * consumer root), so the gate stays reproducible without committing 17 MB.
+ */
+function writeSyntheticFixture(target) {
+  const write = (relative, content) => {
+    const file = path.join(target, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content, 'utf8');
+  };
+  const json = (value) => `${JSON.stringify(value, null, 2)}\n`;
+  write(
+    'package.json',
+    json({
+      name: 'anemia-ui-workspace',
+      version: '1.0.0',
+      private: true,
+      type: 'module',
+      workspaces: ['packages/*', 'apps/*'],
+    }),
+  );
+  write(
+    'tsconfig.json',
+    json({
+      compilerOptions: {
+        target: 'ES2022',
+        module: 'ESNext',
+        moduleResolution: 'Bundler',
+        strict: true,
+        skipLibCheck: true,
+      },
+      include: [],
+    }),
+  );
+  write(
+    '.nexus/nexus.config.json',
+    json({
+      configVersion: 1,
+      defaults: {
+        ignore: {
+          dirs: [],
+          files: [],
+          globs: [],
+          include: [],
+          modes: ['build', 'update', 'watch'],
+          pruneWatcher: true,
+        },
+        budgets: { maxTokens: 8000, maxFiles: 200 },
+        resources: { concurrency: 'auto' },
+        output: { format: 'auto', color: 'auto', width: 120, pager: 'auto' },
+      },
+      workspaces: {
+        mode: 'prompt',
+        roots: ['anemia-ui', 'anemia-ui-docs'],
+        exclude: [],
+        followTsReferences: false,
+      },
+      roots: {},
+      style: { aliases: {}, extensions: ['.css'], html: false },
+      architecture: { modules: [] },
+      surface: { entries: [], manual: [], baselinePath: 'nexus.baseline.json' },
+      vue: { typeResolver: null },
+      experimental: { fileFastPath: false },
+      commands: { allow: [] },
+    }),
+  );
+  write(
+    'packages/ui/package.json',
+    json({
+      name: 'anemia-ui',
+      version: '1.0.0',
+      private: true,
+      type: 'module',
+      exports: { '.': { types: './dist/index.d.ts', import: './dist/index.js' } },
+    }),
+  );
+  write(
+    'packages/ui/tsconfig.json',
+    json({
+      compilerOptions: {
+        target: 'ES2022',
+        module: 'ESNext',
+        moduleResolution: 'Bundler',
+        strict: true,
+        skipLibCheck: true,
+      },
+      include: ['src'],
+    }),
+  );
+  const generated = [];
+  for (let index = 0; index < 210; index += 1) {
+    generated.push(`export const component${String(index).padStart(3, '0')} = ${index};`);
   }
+  write('packages/ui/src/generated.ts', `${generated.join('\n')}\n`);
+  write(
+    'packages/ui/src/helper.ts',
+    'export function helper(value: string): string {\n  return `[${value}]`;\n}\n',
+  );
+  write(
+    'packages/ui/src/mbutton.ts',
+    "export const MButton = { name: 'MButton', kind: 'button' } as const;\n",
+  );
+  write(
+    'packages/ui/src/index.ts',
+    "export * from './generated';\nexport { MButton } from './mbutton';\nexport { helper } from './helper';\n",
+  );
+  write(
+    'packages/ui/src/components/button/Button.vue',
+    '<script setup lang="ts">\nimport { helper } from \'../../helper\';\nconst label = helper(\'button\');\n</script>\n\n<template>\n  <button class="button">{{ label }}</button>\n</template>\n',
+  );
+  write(
+    'apps/docs/package.json',
+    json({ name: 'anemia-ui-docs', version: '1.0.0', private: true, type: 'module' }),
+  );
+  write(
+    'apps/docs/tsconfig.json',
+    json({
+      compilerOptions: {
+        target: 'ES2022',
+        module: 'ESNext',
+        moduleResolution: 'Bundler',
+        strict: true,
+        skipLibCheck: true,
+      },
+      include: ['src'],
+    }),
+  );
+  write('apps/docs/src/mbutton.ts', "export function MButton(): string {\n  return 'docs';\n}\n");
+  write(
+    'apps/docs/src/index.ts',
+    "import { MButton as MButtonView } from 'anemia-ui';\nexport { MButton } from './mbutton';\nexport const demo = MButtonView;\n",
+  );
+}
+
+async function main() {
+  const forceSynthetic = process.argv.includes('--synthetic');
+  const localFixture =
+    !forceSynthetic && fs.existsSync(path.join(SOURCE, '.nexus', 'nexus.config.json'));
   fs.rmSync(TARGET, { recursive: true, force: true });
   fs.mkdirSync(path.dirname(TARGET), { recursive: true });
-  fs.cpSync(SOURCE, TARGET, {
-    recursive: true,
-    dereference: true,
-    filter: (source) => {
-      const segments = path.relative(SOURCE, source).split(path.sep);
-      if (segments.includes('node_modules')) return false;
-      if (segments[0] === '.nexus' && (segments[1] === 'roots' || segments[1] === 'cache')) {
-        return false;
-      }
-      return true;
-    },
-  });
+  if (localFixture) {
+    fs.cpSync(SOURCE, TARGET, {
+      recursive: true,
+      dereference: true,
+      filter: (source) => {
+        const segments = path.relative(SOURCE, source).split(path.sep);
+        if (segments.includes('node_modules')) return false;
+        if (segments[0] === '.nexus' && (segments[1] === 'roots' || segments[1] === 'cache')) {
+          return false;
+        }
+        return true;
+      },
+    });
+  } else {
+    process.stdout.write(
+      'NOTE local dogfood fixture absent; generating the synthetic equivalent (ANX-G11)' + '\n',
+    );
+    writeSyntheticFixture(TARGET);
+  }
 
   const configPath = path.join(TARGET, '.nexus', 'nexus.config.json');
   const config = readJson(configPath);

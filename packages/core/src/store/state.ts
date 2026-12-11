@@ -153,19 +153,27 @@ export function isProcessAlive(pid: number): boolean {
 }
 
 /**
- * Crash leftovers: a marker whose process is gone, or one older than the
- * stale threshold, is removed. Returns the removed marker (for diagnosis).
+ * Crash leftovers: only a marker whose process is gone is removed.
+ *
+ * ANX-C12: the previous version also removed a marker older than
+ * `staleAfterMs` even while its pid was alive, so a build longer than the
+ * marker threshold (default 30 min) disappeared from the state machine and
+ * queries reported the root as `fresh` during indexing (docs/12 12.4.3-4).
+ * Liveness is authoritative; `staleAfterMs` is retained for callers/diagnostics
+ * but never overrides a live owner. Returns the removed marker.
  */
 export function clearStaleIndexingMarker(
   projectRoot: string,
   rootId: string,
+  // Kept for call-site compatibility; liveness now decides, see above.
   staleAfterMs = 30 * 60 * 1000,
 ): IndexingMarker | null {
   const marker = readIndexingMarker(projectRoot, rootId);
   if (marker === null) return null;
-  const age = Date.now() - Date.parse(marker.startedAt);
-  const alive = isProcessAlive(marker.pid);
-  if (alive && Number.isFinite(age) && age < staleAfterMs) return null;
+  if (isProcessAlive(marker.pid)) return null;
+  // Dead owner: age is irrelevant (a dead process cannot finish the build), but
+  // the threshold stays part of the public signature for existing callers.
+  void staleAfterMs;
   endIndexing(projectRoot, rootId);
   return marker;
 }

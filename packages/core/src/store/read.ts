@@ -29,6 +29,31 @@ export interface ReadStore {
   build: CommittedBuildRow;
 }
 
+/**
+ * ANX-C18: `openReadStore` collapses every unreadable reason to `null`, which
+ * made query commands report E01/E05 ("symbol/file does not exist") for a
+ * schema mismatch (E06) or a corrupt database (E07). This helper classifies the
+ * cause so the query layer can return the documented error code.
+ */
+export function diagnoseReadStore(dbPath: string): 'E06' | 'E07' | 'E19' | null {
+  if (!fs.existsSync(dbPath)) return 'E19';
+  let db: DatabaseSync;
+  try {
+    db = openDatabase(dbPath, { readOnly: true });
+  } catch {
+    return 'E07';
+  }
+  try {
+    if (readSchemaVersion(db) !== SCHEMA_VERSION) return 'E06';
+    if (latestCommittedBuild(db) === null) return 'E19';
+    return null;
+  } catch {
+    return 'E07';
+  } finally {
+    db.close();
+  }
+}
+
 export function openReadStore(dbPath: string): ReadStore | null {
   if (!fs.existsSync(dbPath)) return null;
   let db: DatabaseSync;
@@ -250,10 +275,15 @@ export function searchSymbols(store: ReadStore, filter: SearchFilter): SymbolRec
   return rows.map(rowToSymbol);
 }
 
+/**
+ * ANX-C13: `files` keeps rows for every retained committed build
+ * (`pruneBuilds(keep=2)`), so every read must be scoped to the reader's build.
+ */
 export function sampleFilePaths(store: ReadStore, limit = 10): string[] {
-  const rows = store.db.prepare('select path from files order by path limit ?').all(limit) as Array<
-    Record<string, unknown>
-  >;
+  const bounded = Math.min(Math.max(limit, 1), 1000);
+  const rows = store.db
+    .prepare('select path from files where build_id = ? order by path limit ?')
+    .all(store.build.buildId, bounded) as Array<Record<string, unknown>>;
   return rows.map((row) => String(row.path ?? ''));
 }
 
@@ -289,7 +319,9 @@ export function readFileRecords(store: ReadStore, limit = 20000): FileRecord[] {
 }
 
 export function countFiles(store: ReadStore): number {
-  const row = store.db.prepare('select count(*) as count from files').get() as { count?: unknown };
+  const row = store.db
+    .prepare('select count(*) as count from files where build_id = ?')
+    .get(store.build.buildId) as { count?: unknown };
   return typeof row.count === 'number' ? row.count : 0;
 }
 

@@ -24,7 +24,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildWorkspace, loadConfig, runInit } from 'anemia-core';
 
 import { recoverPending } from '../src/store/commit.js';
-import { ensureSchema, latestCommittedBuild, openDatabase, pendingBuilds } from '../src/store/db.js';
+import {
+  ensureSchema,
+  latestCommittedBuild,
+  openDatabase,
+  pendingBuilds,
+} from '../src/store/db.js';
 import { databasePath, manifestPath, readManifest } from '../src/store/manifest.js';
 import { countSymbols, openReadStore, readSymbolsForFile } from '../src/store/read.js';
 import { recoverWorkspace } from '../src/store/recovery.js';
@@ -143,7 +148,9 @@ function readSymbolIds(db: DatabaseSync, buildId: string): string[] {
 
 function readActiveHistoryIds(db: DatabaseSync): string[] {
   const rows = db
-    .prepare("select symbol_id as id from symbol_id_history where status = 'active' order by symbol_id")
+    .prepare(
+      "select symbol_id as id from symbol_id_history where status = 'active' order by symbol_id",
+    )
     .all() as Array<{ id?: unknown }>;
   return rows.map((row) => String(row.id ?? ''));
 }
@@ -174,7 +181,10 @@ function assertHistoryMatchesCommitted(project: string): InvariantSnapshot {
         "select symbol_id as id from symbol_id_history where status = 'active' and symbol_id not in (select symbol_id from symbols where build_id = ?)",
       )
       .get(committedBuildId) as { id?: unknown } | undefined;
-    expect(addedRow, 'an active history row not backed by the committed build survived').toBeUndefined();
+    expect(
+      addedRow,
+      'an active history row not backed by the committed build survived',
+    ).toBeUndefined();
     return {
       committedBuildId,
       committedIds,
@@ -371,7 +381,9 @@ describe('ANX-C03 schema-version gate before DDL', () => {
     const present = new DatabaseSync(dbPath, { readOnly: true });
     try {
       expect(
-        present.prepare("select name from sqlite_master where type = 'table' and name = 'tests'").get(),
+        present
+          .prepare("select name from sqlite_master where type = 'table' and name = 'tests'")
+          .get(),
       ).toBeDefined();
     } finally {
       present.close();

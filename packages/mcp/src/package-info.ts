@@ -23,5 +23,5 @@ export function mcpPackageInfo(): McpPackageInfo {
   } catch {
     // fall through to defaults
   }
-  return { name: 'anemia-mcp', version: '0.1.3' };
+  return { name: 'anemia-mcp', version: '0.0.0' };
 }

@@ -18,6 +18,8 @@ import {
   type VueProjection,
 } from './project.js';
 import { collectTemplateFallbackEdges } from './template-fallback.js';
+import { normalizeShadowEngineRef } from './shadow.js';
+import { nexusError } from '../errors.js';
 
 export interface VueTemplateEdgeStats {
   total: number;
@@ -322,7 +324,13 @@ export function mapVueSymbolsAndReferences(options: MapVueSymbolsOptions): VueMa
       if (quality === 'unmapped') stats.unmapped += 1;
     }
     assignment.mappingQuality = quality === 'unmapped' ? 'unmapped' : quality;
-    scipSymbolBySymbolId.set(assignment.symbolId, scipSymbol);
+    // ANX-B12: the persisted engine_ref/evidence must not carry the build-time
+    // shadow token; the in-memory key maps above keep the raw symbol so
+    // occurrence lookups still match.
+    scipSymbolBySymbolId.set(
+      assignment.symbolId,
+      scipSymbol === null ? null : normalizeShadowEngineRef(scipSymbol),
+    );
     qualityBySymbolId.set(assignment.symbolId, quality);
     const record = toSymbolRecord(assignment, quality === 'unmapped' ? 'unmapped' : quality);
     record.analysisEngine = 'vue-language-core';
@@ -589,6 +597,38 @@ export function mapVueSymbolsAndReferences(options: MapVueSymbolsOptions): VueMa
       else templateEdges.heuristic += 1;
       const entry = perFile.get(projection.path);
       if (entry !== undefined) entry.templateEdges += 1;
+    }
+  }
+
+  // E11 guard (ANX-B08 / docs/04 §4.1.2 rule 3): no generated `__VLS_` symbol
+  // may leak into the reference output. User declarations that merely use the
+  // prefix are kept only when their source range actually contains the name, so
+  // the guard checks the mapped source text rather than the name alone.
+  for (const reference of references) {
+    for (const symbolId of [reference.targetSymbolId, reference.sourceSymbolId]) {
+      if (symbolId === null) continue;
+      const declaration = declarationsBySymbolId.get(symbolId);
+      if (declaration === undefined || !declaration.name.startsWith('__VLS_')) continue;
+      const projection = projectionByPath.get(declaration.path);
+      if (projection === undefined) continue;
+      // `offsetToPosition` returns 1-based lines; declaration lines are stored
+      // in that convention.
+      const lineIndex = declaration.nameLine - 1;
+      const lineStart = projection.sourceLineStarts[lineIndex] ?? 0;
+      const lineEnd = projection.sourceLineStarts[lineIndex + 1] ?? projection.source.length;
+      const lineText = projection.source.slice(lineStart, lineEnd);
+      const mapped = lineText.slice(
+        declaration.nameCol,
+        declaration.nameCol + declaration.name.length,
+      );
+      if (mapped !== declaration.name) {
+        throw nexusError('E11', 'internal Vue symbol leaked into references', {
+          reason: `references contains generated symbol ${declaration.name} with no .vue source range`,
+          suggestion:
+            'This is an index bug; rebuild and report it (docs/04-architecture.md §4.1.2 rule 3).',
+          evidence: { file: declaration.path, symbolId, name: declaration.name },
+        });
+      }
     }
   }
 

@@ -24,6 +24,47 @@ export interface StartedMcpServer {
   close(): Promise<void>;
 }
 
+export interface StdinCloseOptions {
+  /** Override for tests; production uses process.stdin. */
+  stdin?: NodeJS.ReadableStream;
+  /** Override for tests; production exits the process. */
+  exit?: (code: number) => void;
+}
+
+/**
+ * ANX-F04: the MCP stdio spec expects the server to exit when the client
+ * closes stdin. serveStdio only closes the MCP Server; the RuntimeState owns
+ * the fs watcher and timers, so without this hook `nex mcp --watch` would keep
+ * watching and writing after the client is gone.
+ */
+export function attachStdinClose(
+  close: () => Promise<void>,
+  options: StdinCloseOptions = {},
+): () => void {
+  const stdin = options.stdin ?? process.stdin;
+  const exit = options.exit ?? ((code: number): void => process.exit(code));
+  let finished = false;
+  const finish = (): void => {
+    if (finished) return;
+    finished = true;
+    void (async () => {
+      try {
+        await close();
+      } catch {
+        // best effort: the process is leaving either way
+      } finally {
+        exit(0);
+      }
+    })();
+  };
+  stdin.once('end', finish);
+  stdin.once('close', finish);
+  return () => {
+    stdin.removeListener('end', finish);
+    stdin.removeListener('close', finish);
+  };
+}
+
 export function createMcpServer(
   runtime: RuntimeState,
   options: { readOnly?: boolean } = {},
@@ -59,11 +100,22 @@ export async function startMcpServer(options: McpServerOptions): Promise<Started
   }
   startBootstrap(runtime);
   startWatch(runtime);
+  if (runtime.options.readOnly === true) {
+    // ANX-F06: be explicit about the WAL side-file limitation at startup.
+    process.stderr.write(
+      '[nex mcp] read-only: refresh/bootstrap/watch disabled; SQLite may create or touch .nexus/roots/<id>/index.db-shm and -wal (index content is never written)\n',
+    );
+  }
+  const close = async (): Promise<void> => {
+    await handle.close();
+    await closeRuntime(runtime);
+  };
+  const detachStdinClose = attachStdinClose(close);
   return {
     runtime,
     close: async () => {
-      await handle.close();
-      await closeRuntime(runtime);
+      detachStdinClose();
+      await close();
     },
   };
 }

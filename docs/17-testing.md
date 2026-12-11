@@ -58,7 +58,7 @@ fixtures/local/            # 已加入 .gitignore，用户自行拷入
   my-project/             # 任意真实项目，可随时删除
 ```
 
-（0.1.x 未提供 `nex test`，固定返回 E24；以下为保留设计。）只有显式指定才会读取：`nex test --fixtures local --project my-project`。目录为空时跳过并提示，不计为失败。真实项目的定位只有两个：观察规模化行为与主观体验；所有正确性断言仍以合成夹具和 tsserver 对照为准。
+（1.0 未提供 `nex test`，固定返回 E24；以下为保留设计。）只有显式指定才会读取：`nex test --fixtures local --project my-project`。目录为空时跳过并提示，不计为失败。真实项目的定位只有两个：观察规模化行为与主观体验；所有正确性断言仍以合成夹具和 tsserver 对照为准。
 
 ### 17.1.3 测试成本预算
 

@@ -132,6 +132,8 @@ Vue 组件条目额外携带 `propsCoverage`（`resolved` / `total`）与未解�
 
 输出要求：每条差分必须带 `evidence`（命中的 Surface 记录、`evidenceSource`、`exportKind`）与 `rationale`（为什么判为这个等级），不能只给结论。无法判定的必须落 `ambiguous`，不得默认归入 breaking 或 internal。
 
+**实现说明（1.0.0）**：签名分级由 `surface/diff.ts` 的结构化签名比较器完成（非字符串切分）：解析参数名/类型/可选性/剩余参数、返回类型与泛型约束，按上表方向判定。参数重排、参数删除、必填参数新增、参数类型收窄、返回类型收窄、泛型约束收紧 → `breaking`；可选参数新增、重载新增、参数类型放宽、返回类型放宽、约束放宽 → `additive`；参数仅改名 → `internal`；集合与方向都不可证（如对象类型结构改变）→ `ambiguous`。多重载按"删除/新增重载"分别判 `breaking`/`additive`。`surface.diff` 同时输出 `staleness`/`staleReason`，工作区存在未索引改动时追加警告。
+
 ## 6.5 弃用链路
 
 废弃 API 必须能给出替代方案：读取 `@deprecated` 注解文本，解析替代符号引用，输出"旧 → 新"的迁移对；无法解析替代符号时标记 `no-successor`，并计入影响分析的高风险项。

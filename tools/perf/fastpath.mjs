@@ -6,7 +6,7 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 
 /**
- * Narrow file fast path performance collector (docs/phase-09-file-fastpath-report.md).
+ * Narrow file fast path performance collector (docs/24-implementation-status.md §24.4).
  *
  * usage: node tools/perf/fastpath.mjs --loc 1000,5000,10000 --updates 3 [--output file]
  *

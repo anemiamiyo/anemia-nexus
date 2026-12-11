@@ -1,6 +1,7 @@
 import type { Coverage, Counts, SymbolRecord } from '../model.js';
-import type { SurfaceEntry } from '../surface/types.js';
+import type { SurfaceEntry, SurfaceOwnership } from '../surface/types.js';
 import { nexusError } from '../errors.js';
+import { encodeOffsetCursor } from '../query/cursor.js';
 import { prepareContext, selectScope, type QueryOptions } from '../query/service.js';
 import { databasePath } from '../store/manifest.js';
 import {
@@ -22,6 +23,7 @@ import {
   searchSymbols,
 } from '../store/read.js';
 import { readSurface } from '../surface/store.js';
+import { buildSurfaceLookup, surfaceOwnershipOf } from '../surface/service.js';
 
 export interface PreflightOptions extends QueryOptions {
   task?: string | null;
@@ -55,6 +57,10 @@ export interface PreflightData {
     noSimilarFound: boolean;
     extraction: ExtractedNames;
     note: string;
+    /** Post-truncation view: candidates carry the same set as `nex similar`. */
+    total: number;
+    truncated: boolean;
+    nextCursor: string | null;
   };
   sources: PreflightSource[];
   dependencies: { direct: number; indirect: number };
@@ -93,16 +99,6 @@ function findTargetSymbol(
   if (symbol !== null) return symbol;
   void rootId;
   return null;
-}
-
-function surfaceEntriesFor(
-  projectRoot: string,
-  rootId: string,
-  symbolIds: ReadonlySet<string>,
-): SurfaceEntry[] {
-  const read = readSurface(projectRoot, rootId);
-  if (read.surface === null || !read.matchesManifest) return [];
-  return read.surface.entries.filter((entry) => symbolIds.has(entry.symbolId));
 }
 
 function aggregateCoverage(values: Array<Coverage | null>): Coverage | null {
@@ -209,6 +205,9 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
           noSimilarFound: true,
           extraction: extraction.names,
           note: 'no-similar-found: no target symbol was extracted, so similarity was not searched',
+          total: 0,
+          truncated: false,
+          nextCursor: null,
         },
         sources: [],
         dependencies: { direct: 0, indirect: 0 },
@@ -264,11 +263,31 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
         targetSymbol ?? fileSymbols.find((symbol) => symbol.isPublic) ?? fileSymbols[0] ?? null;
       const symbolIds = new Set<string>(fileSymbols.map((symbol) => symbol.symbolId));
       if (targetSymbol !== null) symbolIds.add(targetSymbol.symbolId);
-      for (const entry of surfaceEntriesFor(options.projectRoot, report.rootId, symbolIds)) {
-        existing.set(
-          `${report.rootId}|${entry.symbolId}|${entry.entryPath ?? ''}|${entry.condition ?? ''}`,
-          entry,
-        );
+      // D10: an unavailable Surface must be declared, never treated as "no hit".
+      const surfaceRead = readSurface(options.projectRoot, report.rootId);
+      const surfaceAvailable = surfaceRead.surface !== null && surfaceRead.matchesManifest;
+      if (!surfaceAvailable) {
+        context.warnings.push({
+          code: 'E11',
+          message: `root ${report.rootId}: API Surface is unavailable (${surfaceRead.error ?? 'surface.json does not match manifest'}); existingApis and similar scope fall back to module exports`,
+          severity: 'warning',
+        });
+      }
+      const surfaceLookup = buildSurfaceLookup(surfaceAvailable ? surfaceRead.surface : null);
+      const ownershipOf = (symbol: SymbolRecord): SurfaceOwnership =>
+        surfaceAvailable
+          ? surfaceOwnershipOf(surfaceLookup, symbol.symbolId)
+          : symbol.isPublic
+            ? 'public'
+            : 'internal';
+      for (const [symbolId, entries] of surfaceLookup.entriesBySymbolId) {
+        if (!symbolIds.has(symbolId)) continue;
+        for (const entry of entries) {
+          existing.set(
+            `${report.rootId}|${entry.symbolId}|${entry.entryPath ?? ''}|${entry.condition ?? ''}`,
+            entry,
+          );
+        }
       }
       for (const symbol of [primary, ...fileSymbols].filter(
         (symbol): symbol is SymbolRecord => symbol !== null,
@@ -289,6 +308,8 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
         if (sources.size >= 20) break;
       }
       if (primary !== null) {
+        // Same candidate set, threshold and Surface-ownership lookup as
+        // `nex similar` (ANX-D07/D17); `--top` truncation is applied once below.
         const similar = findSimilar(
           store,
           {
@@ -297,7 +318,12 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
             listCandidates: defaultCandidateLister(store),
           },
           primary,
-          { top: 10, scope: 'all', terms: splitIdentifier(primary.name) },
+          {
+            scope: 'all',
+            terms: splitIdentifier(primary.name),
+            minScore: 0,
+            ownershipOf,
+          },
         );
         for (const candidate of similar) {
           const key = candidate.candidate.symbolId;
@@ -315,18 +341,40 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
     }
   }
 
-  const similarCandidates = [...candidates.values()].sort(
+  const SIMILAR_TOP = 10;
+  const similarRanked = [...candidates.values()].sort(
     (left, right) =>
       right.score - left.score ||
       left.candidate.name.localeCompare(right.candidate.name) ||
-      left.location.path.localeCompare(right.location.path),
+      left.location.path.localeCompare(right.location.path) ||
+      left.candidate.symbolId.localeCompare(right.candidate.symbolId),
   );
-  const docs = impact.reports[0]?.docs ?? {
-    related: [],
-    searchedFiles: 0,
-    truncated: false,
-    note: 'not run',
-  };
+  const similarCandidates = similarRanked.slice(0, SIMILAR_TOP);
+  const similarTruncated = similarRanked.length > similarCandidates.length;
+  const similarNextCursor = similarTruncated ? encodeOffsetCursor(similarCandidates.length) : null;
+  // D19: keep documentation hits from every root, not only the first one.
+  const docMatches = new Map<string, (typeof impact.reports)[number]['docs']['related'][number]>();
+  let docsTruncated = false;
+  let docsSearched = 0;
+  for (const report of impact.reports) {
+    docsSearched += report.docs.searchedFiles;
+    docsTruncated = docsTruncated || report.docs.truncated;
+    for (const match of report.docs.related) {
+      docMatches.set(`${match.path}\u0000${String(match.line)}`, match);
+    }
+  }
+  const docs =
+    impact.reports.length === 0
+      ? { related: [], searchedFiles: 0, truncated: false, note: 'not run' }
+      : {
+          related: [...docMatches.values()],
+          searchedFiles: docsSearched,
+          truncated: docsTruncated,
+          note:
+            impact.reports.length === 1
+              ? (impact.reports[0]?.docs.note ?? 'not run')
+              : `merged documentation matches from ${impact.reports.length} root(s): ${docsSearched} markdown file(s) searched`,
+        };
   const tests = {
     related: impact.reports.flatMap((report) => report.tests.related),
     suggestedCommands: [
@@ -341,7 +389,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
     target: targetDescription,
     direct: impact.reports.flatMap((report) => report.direct.items),
     indirect: impact.reports.flatMap((report) => report.indirect.items),
-    similar: similarCandidates.map((candidate) => ({
+    similar: similarRanked.map((candidate) => ({
       name: candidate.candidate.name,
       path: candidate.location.path,
       line: candidate.location.line,
@@ -367,9 +415,13 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
   if (extraction.names.failed && task !== null) {
     notes.push(`symbol extraction from task text failed: ${extraction.names.message}`);
   }
-  if (similarCandidates.length === 0) {
+  if (similarRanked.length === 0) {
     notes.push(
       `no-similar-found within scope ${selection.scope} (${selection.roots.map((root) => root.rootId).join(', ')}), rules ${SIMILARITY_RULES_VERSION}`,
+    );
+  } else if (similarTruncated) {
+    notes.push(
+      `similar candidates are capped at ${SIMILAR_TOP}; ${similarRanked.length - SIMILAR_TOP} more were scored (truncated=true, nextCursor=${similarNextCursor ?? ''}) — the same rules/threshold as \`nex similar\``,
     );
   }
   return {
@@ -384,6 +436,9 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
       noSimilarFound: similarCandidates.length === 0,
       extraction: extraction.names,
       note: 'similarity is heuristic (docs/09-reuse-detection.md 9.1.1); use it to decide reuse/extend/new, never as equivalence',
+      total: similarRanked.length,
+      truncated: similarTruncated,
+      nextCursor: similarNextCursor,
     },
     sources: [...sources.values()].sort((left, right) => left.path.localeCompare(right.path)),
     dependencies: {

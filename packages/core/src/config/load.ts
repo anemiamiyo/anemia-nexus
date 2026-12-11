@@ -59,6 +59,30 @@ function validateCommands(config: NexusConfig, configLabel: string): void {
   }
 }
 
+function validateImplementedFeatures(config: NexusConfig, configLabel: string): void {
+  // ANX-B10: `style.html` and `vue.typeResolver` are documented opt-in
+  // experiments that this release does not implement. Accepting them silently
+  // would advertise a capability that never runs, so they are rejected with an
+  // explicit configuration error (docs/04 §4.1.3 / §4.2, docs/18 §18.4).
+  if (config.style.html) {
+    throw nexusError('E17', 'style.html is not implemented', {
+      reason:
+        'HTML <link rel="stylesheet"> / <style src> indexing is not available in this release',
+      file: configLabel,
+      suggestion: 'Set style.html to false (the default); HTML styles are not indexed.',
+    });
+  }
+  if (config.vue.typeResolver !== null) {
+    throw nexusError('E17', 'vue.typeResolver is not implemented', {
+      reason:
+        'the optional Vue type-resolver command is not available in this release and will not be executed',
+      file: configLabel,
+      suggestion:
+        'Set vue.typeResolver to null (the default); Vue declarations use the projection path.',
+    });
+  }
+}
+
 function parseJsonConfig(
   projectRoot: string,
   absolutePath: string,
@@ -103,6 +127,7 @@ function parseJsonConfig(
     });
   }
   validateCommands(parsed.data, label);
+  validateImplementedFeatures(parsed.data, label);
   return { config: parsed.data, contentHash: sha256Hex(text.replaceAll('\r\n', '\n')) };
 }
 
@@ -169,6 +194,7 @@ export async function loadConfig(options: LoadConfigOptions): Promise<LoadedConf
     trustForThisProcess: trustConfig,
   });
   validateCommands(result.config, displayPath(projectRoot, tsPath));
+  validateImplementedFeatures(result.config, displayPath(projectRoot, tsPath));
   return {
     config: result.config,
     sourcePath: tsPath,

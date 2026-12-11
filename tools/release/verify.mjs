@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
  * install the tarballs into an isolated temporary project and run the 12
  * checks. Nothing is written to the user's global configuration.
  *
- * usage: node tools/release/verify.mjs [--output docs/release/0.0.0.md] [--skip-tests]
+ * usage: node tools/release/verify.mjs [--output <path>] [--skip-tests]
  */
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -181,7 +181,7 @@ try {
 
   const exportProbe = `
 import fs from 'node:fs';
-const packages = ['anemia-core', 'anemia-mcp', 'anemia-adapter-vue'];
+const packages = ['anemia-core', 'anemia-mcp', 'anemia-adapter-vue', 'anemia-cli'];
 const output = [];
 for (const name of packages) {
   const resolved = import.meta.resolve(name);
@@ -189,10 +189,15 @@ for (const name of packages) {
   output.push({ name, resolved: resolved.startsWith('file:') ? 'file' : 'url', exports: pkg.exports });
 }
 for (const name of packages) {
+  // ANX-G01/G04: importing every package, including anemia-cli, must resolve a
+  // library entry and must NOT execute the CLI or exit the process.
   const mod = await import(name);
   output[output.findIndex((entry) => entry.name === name)].loaded = typeof mod === 'object';
 }
 const cliResolved = import.meta.resolve('anemia-cli');
+if (cliResolved.endsWith('/dist/main.js')) {
+  throw new Error('anemia-cli exports still point at the executable main.js');
+}
 console.log(JSON.stringify({ packages: output, cliResolved: cliResolved.startsWith('file:') ? 'file' : 'url' }, null, 2));
 `;
   fs.writeFileSync(path.join(app, 'exports-probe.mjs'), exportProbe);
@@ -202,7 +207,7 @@ console.log(JSON.stringify({ packages: output, cliResolved: cliResolved.startsWi
     'package exports resolve',
     'import(resolve) each subpackage',
     exportsResult,
-    'anemia-core / anemia-mcp / anemia-adapter-vue import; anemia-cli resolved through its bin',
+    'anemia-core / anemia-mcp / anemia-adapter-vue / anemia-cli import through their library entries',
   );
   fs.writeFileSync(path.join(app, 'conditions-probe.mjs'), conditionsScript());
   const conditionsResult = run(process.execPath, ['conditions-probe.mjs'], { cwd: app });

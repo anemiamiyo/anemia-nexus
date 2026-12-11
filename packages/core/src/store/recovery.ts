@@ -21,8 +21,9 @@ import {
   type CommittedBuildRow,
 } from './db.js';
 import { pendingBuilds } from './db.js';
+import { isNexusError } from '../errors.js';
 import { endIndexing, readIndexingMarker, isProcessAlive } from './state.js';
-import { clearDeadRootLock } from './lock.js';
+import { clearDeadRootLock, tryAcquireRootLockSync, type RootLockLease } from './lock.js';
 import { reconcileHistoryAfterDiscard } from './commit.js';
 
 /**
@@ -37,7 +38,9 @@ export type RecoveryOutcome =
   | 'stale-surface'
   | 'invalid'
   | 'corrupt'
-  | 'missing';
+  | 'missing'
+  /** Transient failure (lock/IO/permission); nothing was repaired, retry later. */
+  | 'retryable';
 
 export interface RecoveryResult {
   rootId: string;
@@ -56,6 +59,78 @@ export interface RecoveryOptions {
    * the full check.
    */
   integrityCheck?: boolean;
+}
+
+export interface RecoveryFailureClassification {
+  outcome: 'corrupt' | 'retryable';
+  errorCode: string;
+  reason: string;
+}
+
+/**
+ * ANX-C10 (docs/16-nfr-and-errors.md 16.3): only a failed
+ * `PRAGMA integrity_check`/schema check means the index is corrupt. A busy or
+ * locked database, a permission error or a transient I/O error must stay a
+ * retryable failure so the user is not told to delete a usable index.
+ */
+export function classifyRecoveryFailure(error: unknown): RecoveryFailureClassification {
+  const record =
+    typeof error === 'object' && error !== null ? (error as Record<string, unknown>) : null;
+  const errorCode = typeof record?.code === 'string' ? record.code : '';
+  const errcode = typeof record?.errcode === 'number' ? record.errcode : null;
+  const message = error instanceof Error ? error.message : String(error);
+
+  // SQLITE_BUSY(5)/SQLITE_LOCKED(6): another writer holds the database.
+  if (
+    errcode === 5 ||
+    errcode === 6 ||
+    /database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(message)
+  ) {
+    return { outcome: 'retryable', errorCode: 'E08', reason: message };
+  }
+  // SQLITE_CORRUPT(11)/SQLITE_NOTADB(26): the file really is damaged.
+  if (
+    errcode === 11 ||
+    errcode === 26 ||
+    /database disk image is malformed|file is not a database|SQLITE_CORRUPT|SQLITE_NOTADB/i.test(
+      message,
+    )
+  ) {
+    return { outcome: 'corrupt', errorCode: 'E07', reason: message };
+  }
+  if (errorCode === 'EACCES' || errorCode === 'EPERM' || errorCode === 'EROFS') {
+    return { outcome: 'retryable', errorCode: 'E22', reason: message };
+  }
+  if (
+    errorCode === 'ENOSPC' ||
+    errorCode === 'EMFILE' ||
+    errorCode === 'ENFILE' ||
+    errorCode === 'EBUSY' ||
+    errorCode === 'EAGAIN'
+  ) {
+    return { outcome: 'retryable', errorCode: 'E10', reason: message };
+  }
+  if (isNexusError(error)) {
+    return {
+      outcome: error.code === 'E07' ? 'corrupt' : 'retryable',
+      errorCode: error.code,
+      reason: error.reason,
+    };
+  }
+  return { outcome: 'retryable', errorCode: 'E23', reason: message };
+}
+
+function retryableResult(rootId: string, error: unknown, actions: string[]): RecoveryResult {
+  const classified = classifyRecoveryFailure(error);
+  return {
+    rootId,
+    outcome: classified.outcome,
+    // The previous committed index (if any) is still readable; only the repair
+    // action failed. Marking the root unreadable would deny a usable index.
+    readable: classified.outcome === 'retryable',
+    errorCode: classified.errorCode,
+    actions: [...actions, `recovery-deferred:${classified.errorCode}`],
+  };
 }
 
 export function recoveryEventsPath(projectRoot: string, rootId: string): string {
@@ -370,14 +445,41 @@ export function recoverRoot(
     return { rootId, outcome: 'missing', readable: false, errorCode: null, actions: [] };
   }
 
-  // A live process is mid-build; do not touch its transaction.
+  // A live indexing marker means a process is mid-build. ANX-C05: including a
+  // marker owned by *this* process (in-process executor + concurrent query);
+  // liveness alone decides, never pid equality. Never delete it.
   const marker = readIndexingMarker(projectRoot, rootId);
-  if (marker !== null && isProcessAlive(marker.pid) && marker.pid !== process.pid) {
+  if (marker !== null && isProcessAlive(marker.pid)) {
     return { rootId, outcome: 'normal', readable: true, errorCode: null, actions: ['indexing'] };
   }
-  if (marker !== null) {
-    if (repair) endIndexing(projectRoot, rootId);
-    actions.push('cleared-stale-indexing-marker');
+  if (marker !== null && !repair) {
+    actions.push('stale-indexing-marker');
+  }
+
+  // ANX-C11: recovery is a writer (pending discard, manifest rewrite) and must
+  // hold the per-root lock while it repairs. The lock is acquired non-blocking:
+  // a live writer wins and recovery is deferred to the next command.
+  let lock: RootLockLease | null = null;
+  if (repair) {
+    try {
+      lock = tryAcquireRootLockSync(rootDirectory(projectRoot, rootId));
+    } catch (error) {
+      return retryableResult(rootId, error, actions);
+    }
+    if (lock === null) {
+      return {
+        rootId,
+        outcome: 'normal',
+        readable: true,
+        errorCode: null,
+        actions: [...actions, 'lock-held-by-another-writer'],
+      };
+    }
+    // We now own the root: any surviving marker belongs to a dead process.
+    if (readIndexingMarker(projectRoot, rootId) !== null) {
+      endIndexing(projectRoot, rootId);
+      actions.push('cleared-stale-indexing-marker');
+    }
   }
 
   let db: DatabaseSync | null = null;
@@ -431,6 +533,7 @@ export function recoverRoot(
     if (pending.length > 0) {
       if (repair) {
         db.exec('BEGIN IMMEDIATE');
+        let discardFailure: unknown = null;
         try {
           // ANX-C01: history rows are not build-scoped and were written by the
           // pending transaction; restore them to the committed symbol set in
@@ -459,12 +562,18 @@ export function recoverRoot(
             db.prepare('delete from build_record where build_id = ?').run(row.buildId);
           }
           db.exec('COMMIT');
-        } catch {
+        } catch (error) {
           try {
             db.exec('ROLLBACK');
           } catch {
             // no active transaction
           }
+          discardFailure = error;
+        }
+        // ANX-C10: a failed discard must never be reported as completed; the
+        // manifest repair below could otherwise claim a state that is false.
+        if (discardFailure !== null) {
+          return retryableResult(rootId, discardFailure, [...actions, 'pending-discard-failed']);
         }
         appendRecoveryEvent(projectRoot, rootId, 'pending-discarded', {
           count: pending.length,
@@ -547,11 +656,13 @@ export function recoverRoot(
     }
     return { rootId, outcome: 'normal', readable: true, errorCode: null, actions };
   } catch (error) {
-    const code =
-      typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : 'E07';
-    return { rootId, outcome: 'corrupt', readable: false, errorCode: code, actions };
+    // ANX-C10: never classify a transient failure as corruption. Only an
+    // explicit integrity/schema failure above (or a genuinely corrupt SQLite
+    // file) is E07; everything else stays retryable.
+    return retryableResult(rootId, error, actions);
   } finally {
     db?.close();
+    lock?.release();
   }
 }
 
@@ -608,20 +719,24 @@ export function recoverWorkspace(
     if (rootId.endsWith('.lock')) continue;
     try {
       results.push(recoverRoot(projectRoot, rootId, options));
-    } catch {
+    } catch (error) {
+      const classified = classifyRecoveryFailure(error);
       results.push({
         rootId,
-        outcome: 'corrupt',
-        readable: false,
-        errorCode: 'E07',
-        actions: [],
+        outcome: classified.outcome,
+        readable: classified.outcome === 'retryable',
+        errorCode: classified.errorCode,
+        actions: [`recovery-deferred:${classified.errorCode}`],
       });
     }
   }
   return {
     roots: results,
     repaired: results
-      .filter((result) => result.outcome !== 'normal' && result.readable)
+      .filter(
+        (result) =>
+          result.outcome !== 'normal' && result.outcome !== 'retryable' && result.readable,
+      )
       .map((result) => result.rootId),
     invalid: results
       .filter((result) => !result.readable && result.outcome !== 'missing')

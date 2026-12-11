@@ -47,7 +47,7 @@
 
 | 比较项 | 比较方式 |
 |---|---|
-| 符号集合 | 按 `symbolId` 排序后逐条比对（名称、kind、签名、可见性、`identityConfidence`） |
+| 符号集合 | 按 `symbolId` 排序后逐条比对（名称、kind、签名、可见性）；`identityConfidence` 按下方 12.2.1 规则比较 |
 | 符号身份 | `symbolId` 集合完全相同；`SymbolIdHistory` 的 `active` 集合相同 |
 | 引用关系 | `(source_id, target_id, kind, relationClass, confidence)` 五元组多重集完全相同 |
 | 导出关系 | 导出边多重集相同 |
@@ -59,6 +59,14 @@
 | manifest | 除 `builtAt` / `lastSuccessAt` 外全部相同 |
 
 执行位置：CI 中随机选择 N 个文件做修改、删除、重命名，执行增量后与全量重建比对；N 默认 20，且必须覆盖 17.1 中至少 3 类夹具。
+
+### 12.2.1 身份元数据比较口径（1.0.0 补充）
+
+`identityConfidence` 与 `identityEvidence` 由 5.2.4 定义，**本质上是相对上一构建的历史相关结果**：同一个确定性 `symbolId` 在"有过迁移历史"的索引里可能为 `low`/`medium`，而在从零构建里是首次分配 `high`。因此：
+
+1. **同一历史基线**下的增量 vs 全量重建（同一工作区 `nex update` 后执行 `nex build --rebuild`，或复制含 `.nex/` 历史的孪生项目）必须比较 `identityConfidence`/`identityEvidence`，不一致即失败。
+2. **无历史孪生项目**的"从零全量"比较（clean-room 复现）必须至少比较确定性身份字段（`symbolId`、kind、name、签名、可见性）；历史相关元数据使用 `verifyIncrementalEquivalence({ compareIdentityMetadata: false })` 排除，不得因此放宽 `symbolId` 的逐条比较。
+3. 出现第 2 类差异时，报告必须标明"历史相关元数据差异"，不得把它当作身份分叉（真正分叉是 `symbolId` 不同）。
 
 失败处理：不一致即判失败并输出差异快照（前 20 条差异 + 计数），**不得自动"取全量结果覆盖"以掩盖增量缺陷**。修复前禁止发布。
 

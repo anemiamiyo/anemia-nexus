@@ -35,15 +35,69 @@ export function resolveFormat(value: unknown): FormatDecision {
 
 type Row = Record<string, unknown>;
 
+export interface SanitizeOptions {
+  /**
+   * Escape newlines as the two characters `\n`. Used for every field that is
+   * rendered on one compact line so untrusted input cannot forge extra
+   * envelope/evidence lines (ANX-F02).
+   */
+  singleLine?: boolean;
+}
+
+// eslint-disable-next-line no-control-regex -- ANSI SGR/OSC stripping requires matching ESC/BEL bytes
+const OSC_SEQUENCE = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
+// eslint-disable-next-line no-control-regex -- ANSI CSI stripping requires matching ESC bytes
+const CSI_SEQUENCE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
+// eslint-disable-next-line no-control-regex -- stray ESC stripping
+const OTHER_ESC_SEQUENCE = /\u001b(?:[ -/]*[@-~])?/g;
+/** C0 controls except LF, plus DEL and C1 controls. */
+// eslint-disable-next-line no-control-regex -- C0/C1 control stripping is the point of the sanitizer
+const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
+
+/**
+ * ANX-F02: every string that reaches `content[].text` goes through this
+ * filter. It removes ANSI/ESC sequences (CSI, OSC and other ESC forms) and
+ * remaining C0/C1 controls, normalizes CRLF/CR to LF, and can escape newlines
+ * for single-line fields. The compact text track must never contain a raw
+ * 0x1B (docs/15 §15 header, docs/20 #35) and must never let an untrusted
+ * string open a new evidence line.
+ */
+export function sanitizeText(value: string, options: SanitizeOptions = {}): string {
+  let cleaned = value.replace(/\r\n?/g, '\n');
+  cleaned = cleaned.replace(OSC_SEQUENCE, '');
+  cleaned = cleaned.replace(CSI_SEQUENCE, '');
+  cleaned = cleaned.replace(OTHER_ESC_SEQUENCE, '');
+  cleaned = cleaned.replace(CONTROL_CHARS, '');
+  cleaned = cleaned.replace(/\t/g, ' ');
+  if (options.singleLine === true) cleaned = cleaned.replace(/\n/g, '\\n');
+  return cleaned;
+}
+
 function record(value: unknown): Row | null {
   return typeof value === 'object' && value !== null ? (value as Row) : null;
 }
 
 function text(value: unknown, fallback = '-'): string {
-  if (typeof value === 'string') return value;
+  if (typeof value === 'string') return sanitizeText(value, { singleLine: true });
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
-  if (value === null || value === undefined) return fallback;
-  return JSON.stringify(value);
+  if (value === null || value === undefined) {
+    return sanitizeText(fallback, { singleLine: true });
+  }
+  return sanitizeText(JSON.stringify(value), { singleLine: true });
+}
+
+function textList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const entries = value.map((entry) => sanitizeText(String(entry), { singleLine: true }));
+  return [...new Set(entries)].filter((entry) => entry !== '');
+}
+
+/**
+ * 22.2 #5: every response starts with the current mode and the degraded list
+ * so a syntax-only/scoped degradation is never hidden (ANX-F09).
+ */
+function modeLine(data: Row): string {
+  return `mode ${text(data.mode, 'normal')} degraded=[${textList(data.degraded).join(',')}]`;
 }
 
 function itemsOf(data: Row, key = 'items'): Row[] {
@@ -86,7 +140,7 @@ function coverageLine(data: Row): string {
 }
 
 function envelopeLines(data: Row): string[] {
-  const lines: string[] = [];
+  const lines: string[] = [modeLine(data)];
   const counts = countsLine(data);
   if (counts !== '') lines.push(counts);
   const coverage = coverageLine(data);
@@ -97,10 +151,8 @@ function envelopeLines(data: Row): string[] {
       '-',
     )} truncated=${text(data.truncated, 'false')} nextCursor=${text(data.nextCursor, 'null')}`,
   );
-  const degraded = Array.isArray(data.degraded) ? data.degraded : [];
-  lines.push(`degraded=${degraded.length === 0 ? '[]' : degraded.join(',')}`);
   const notes = Array.isArray(data.notes) ? data.notes : [];
-  for (const note of notes) lines.push(`note ${String(note)}`);
+  for (const note of notes) lines.push(`note ${text(note, '')}`);
   return lines;
 }
 
@@ -252,7 +304,12 @@ function contextLines(data: Row): string[] {
         `  ${text(item.kind)} ${text(item.path)}:${text(item.line)} ${text(item.symbolId)} ${text(item.name)} ${text(item.reason)} ${text(item.relationClass)}`,
       );
       if (typeof item.excerpt === 'string') {
-        for (const excerptLine of item.excerpt.split('\n')) lines.push(`    | ${excerptLine}`);
+        // Source text comes from the analysed repository and is untrusted:
+        // normalize CRLF, strip ANSI/controls, then keep one evidence line per
+        // excerpt line with a fixed `    | ` prefix (ANX-F02).
+        for (const excerptLine of sanitizeText(item.excerpt).split('\n')) {
+          lines.push(`    | ${sanitizeText(excerptLine, { singleLine: true })}`);
+        }
       }
     }
   }
@@ -291,42 +348,85 @@ function refreshLines(data: Row): string[] {
 
 /** Compact text track for the MCP `content` field. No ANSI, no absolute paths. */
 export function renderCompact(tool: string, data: Row): string {
-  const lines: string[] = [];
+  // 22.2 #5: the mode/degraded line is the first line of every response.
+  const envelope = envelopeLines(data);
+  const header = envelope[0] ?? modeLine({});
+  const envelopeTail = envelope.slice(1);
+  const body: string[] = [];
   switch (tool) {
     case 'status':
-      lines.push(...statusLines(data));
+      body.push(...statusLines(data));
       break;
     case 'symbol':
-      lines.push(...symbolLines(data));
+      body.push(...symbolLines(data));
       break;
     case 'references':
-      lines.push(...referenceLines(data));
+      body.push(...referenceLines(data));
       break;
     case 'search':
-      lines.push(...symbolLines(data));
-      lines.push(...fileLines(data));
+      body.push(...symbolLines(data));
+      body.push(...fileLines(data));
       break;
     case 'deps':
-      lines.push(...depsLines(data));
+      body.push(...depsLines(data));
       break;
     case 'impact':
-      lines.push(...impactLines(data));
+      body.push(...impactLines(data));
       break;
     case 'context':
-      lines.push(...contextLines(data));
+      body.push(...contextLines(data));
       break;
     case 'similar':
-      lines.push(...similarLines(data));
+      body.push(...similarLines(data));
       break;
     case 'refresh':
-      lines.push(...refreshLines(data));
+      body.push(...refreshLines(data));
       break;
     default:
-      lines.push(JSON.stringify(data));
+      body.push(JSON.stringify(data));
       break;
   }
-  lines.push(...envelopeLines(data));
-  return lines.join('\n');
+  return [header, ...body, ...envelopeTail].join('\n');
+}
+
+/**
+ * ANX-F16: the compact text track has a soft budget. Oversized responses are
+ * never silently cut: the remaining marker states how many characters were
+ * omitted and that `structuredContent` remains complete (docs/15 §15.3).
+ */
+export const MAX_CONTENT_CHARS = 256 * 1024;
+
+export interface ContentBudgetResult {
+  text: string;
+  truncated: boolean;
+  originalChars: number;
+  returnedChars: number;
+}
+
+export function applyContentBudget(
+  value: string,
+  maxChars: number = MAX_CONTENT_CHARS,
+): ContentBudgetResult {
+  if (value.length <= maxChars) {
+    return {
+      text: value,
+      truncated: false,
+      originalChars: value.length,
+      returnedChars: value.length,
+    };
+  }
+  const marker = `\nnote content budget: ${value.length - maxChars} character(s) omitted from the compact text track; structuredContent remains complete`;
+  const hardLimit = Math.max(0, maxChars - marker.length - 8);
+  const head = value.slice(0, hardLimit);
+  const lastNewline = head.lastIndexOf('\n');
+  const body = lastNewline > 0 ? head.slice(0, lastNewline) : head;
+  const budgeted = `${body}${marker}`;
+  return {
+    text: budgeted,
+    truncated: true,
+    originalChars: value.length,
+    returnedChars: budgeted.length,
+  };
 }
 
 function relativeFile(projectRoot: string, file: string | null): string | null {
@@ -340,6 +440,8 @@ function relativeFile(projectRoot: string, file: string | null): string | null {
 /**
  * 16.4: four-line human layer, machine layer on the JSON track. Errors are
  * returned as `isError: true` content, never thrown into the protocol.
+ * Untrusted values (identifier/root/reason) are sanitized before they are
+ * concatenated so a newline cannot forge another error/evidence line (ANX-F02).
  */
 export function renderErrorText(error: NexusError, format: McpFormat, projectRoot: string): string {
   const file = relativeFile(projectRoot, error.file);
@@ -362,12 +464,16 @@ export function renderErrorText(error: NexusError, format: McpFormat, projectRoo
     error.suggestion === ''
       ? 'Ask the human/CI operator to run `nex doctor` for diagnostics before retrying.'
       : error.suggestion;
-  const command = suggestion.includes('nex ')
-    ? `Ask the human/CI operator to run: ${suggestion} (terminal only; MCP clients must not execute CLI commands).`
-    : `Stop and report this to the human/CI operator: ${suggestion}`;
+  const safeSuggestion = sanitizeText(suggestion, { singleLine: true });
+  const command = safeSuggestion.includes('nex ')
+    ? `Ask the human/CI operator to run: ${safeSuggestion} (terminal only; MCP clients must not execute CLI commands).`
+    : `Stop and report this to the human/CI operator: ${safeSuggestion}`;
   const prerequisites = `Node ${process.versions.node} (requires >=22.16.0); configuration: .nexus/nexus.config.json; git and tsconfig are checked by \`nex init\`.`;
   const pitfalls =
     'If a command name collides with another package, use the fallback command `anex`; an unapproved TypeScript config is never executed.';
-  const conclusion = `${error.message} — ${error.reason} (${error.code})`;
+  const conclusion = `${sanitizeText(error.message, { singleLine: true })} — ${sanitizeText(
+    error.reason,
+    { singleLine: true },
+  )} (${sanitizeText(error.code, { singleLine: true })})`;
   return [conclusion, command, prerequisites, pitfalls].join('\n');
 }

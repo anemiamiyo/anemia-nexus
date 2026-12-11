@@ -21,6 +21,7 @@ import {
   assertGitWorkTree,
   diffLineRanges,
   diffNameStatus,
+  listUntrackedFiles,
   readWorkingFile,
   resolveBase,
   showFileAtRef,
@@ -306,7 +307,20 @@ export async function runPostflight(options: PostflightOptions): Promise<Postfli
   const base = resolveBase(projectRoot, options.base);
   const context = await prepareContext(options);
   const selection = selectScope(context, options);
-  const changes = diffNameStatus(projectRoot, base);
+  // Git diff does not include untracked files; a new module would otherwise be
+  // invisible and a new public API would never be audited (ANX-D11).
+  const trackedChanges = diffNameStatus(projectRoot, base);
+  const untrackedFiles = listUntrackedFiles(projectRoot);
+  const untrackedSet = new Set(untrackedFiles);
+  const changes = [
+    ...trackedChanges.filter((change) => !untrackedSet.has(change.file)),
+    ...untrackedFiles.map((file): GitChange => ({ status: 'A', file, oldPath: null })),
+  ].sort(
+    (left, right) =>
+      left.file.localeCompare(right.file) ||
+      (left.oldPath ?? '').localeCompare(right.oldPath ?? '') ||
+      left.status.localeCompare(right.status),
+  );
   const notes: string[] = [];
   const findings: Finding[] = [];
   const changedSymbols: ChangedSymbol[] = [];
@@ -595,7 +609,9 @@ export async function runPostflight(options: PostflightOptions): Promise<Postfli
             evidence: { name: symbol.name, change: symbol.change },
             suggestion:
               'Add or update a test that references this symbol; no relation was found in the index.',
-            origin: 'introduced',
+            // A missing test on a symbol that already existed is a pre-existing
+            // workspace gap, not something this change introduced (ANX-D14).
+            origin: symbol.change === 'added' ? 'introduced' : 'pre-existing',
             blockable: false,
           }),
         );
@@ -710,8 +726,13 @@ export async function runPostflight(options: PostflightOptions): Promise<Postfli
     }
   }
 
+  if (untrackedFiles.length > 0) {
+    notes.push(
+      `${untrackedFiles.length} untracked file(s) included as added (git ls-files --others --exclude-standard)`,
+    );
+  }
   if (changes.length === 0) {
-    notes.push(`no tracked changes against ${base}; postflight has nothing to audit`);
+    notes.push(`no tracked or untracked changes against ${base}; postflight has nothing to audit`);
   }
   const missingRoots = changes.filter(
     (change) => selectRootForFile(selection.roots, change.file) === null,

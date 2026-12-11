@@ -30,7 +30,7 @@ v1.24 对本章做了结构性重排（P2-01/P2-02），并修复 v1.23 中参�
 | | `nex verify` | 受授权白名单的检查命令编排 | 执行用户授权命令 |
 | 接入 | `nex print <asset>` | 打印 mcp-config / agents / skill 片段 | 只读（**永不写文件**） |
 | | `nex mcp` | 启动 MCP 服务（`--watch` / `--read-only` / `--auto-bootstrap`） | 写 `.nexus/`（非 read-only） |
-| 测试 | `nex test`（0.1.x 未提供，固定返回 E24） | 运行夹具与一致性测试 | 尚未实现，不写任何文件 |
+| 测试 | `nex test`（1.0 未提供，固定返回 E24） | 运行夹具与一致性测试 | 尚未实现，不写任何文件 |
 
 兼容别名（保留，不推荐新使用）：`nex query` → `nex search`；`nex mcp-config` → `nex print mcp-config`；`nex agents` → `nex print agents`；`nex skill` → `nex print skill`。别名在 `--help` 中不出现在主列表，仅在"兼容"附注中列出。
 
@@ -43,14 +43,14 @@ v1.24 对本章做了结构性重排（P2-01/P2-02），并修复 v1.23 中参�
 | `--format <fmt>` | `pretty` \| `lines` \| `json` \| `markdown` | 见 11.4 | 输出格式；非法值报错退出 64，不回落 |
 | `--color <mode>` | `auto` \| `always` \| `never` | `auto` | 仅影响 pretty |
 | `--no-color` | flag | — | 等价 `--color never` |
-| `--width <n>` | 正整数 | `min(COLUMNS, 120)` | 仅影响 pretty |
-| `--pager <mode>` | `auto` \| `off` | `auto` | 仅 pretty + TTY 生效；非 TTY 强制 off |
+| `--width <n>` | 正整数 | `min(COLUMNS, 120)` | 仅影响 pretty；显式传入会按宽度折行 |
+| `--pager <mode>` | `auto` \| `off` | `auto` | 1.0.0 未实现分页器；仅 `--pager off` 是有效 no-op，其它值报 E00（见 11.3 说明） |
 | `--compact` | flag | 关 | 与 `--format pretty` 同现时被忽略，stderr 提示一句，不报错 |
 | `--verbose` | flag | 关 | 诊断信息写 stderr，不污染 stdout |
 | `--quiet` | flag | 关 | 只输出结果，不输出进度与提示 |
 | `--explain` | flag | 关 | 输出判定依据（`relationClass` / `confidence` / `evidence`） |
-| `--no-truncate` | flag | 关 | 要求完整输出；超大结果改为分页游标 |
-| `--budget-hint <tokens>` | 正整数 | 无 | 软性预算提示；超预算只降级层次，不删条目 |
+| `--no-truncate` | flag | 关 | 仅 `context` 支持；其它命令传入报 E00，避免"看似生效"的静默 flag |
+| `--budget-hint <tokens>` | 正整数 | 无 | 1.0.0 未实现软预算通道；传入报 E00 |
 | `--cursor <token>` | 字符串 | 无 | 续读游标 |
 | `--output-file <path>` | 路径 | 无 | 显式落盘；默认不写任何文件 |
 | `--root <rootId>` | 字符串 | 无（缺省查全部 root） | 单 root；与 `--roots` 互斥（同现报 64） |
@@ -77,7 +77,7 @@ v1.24 对本章做了结构性重排（P2-01/P2-02），并修复 v1.23 中参�
 | `status` | `--roots <sel>`、`--json-schema`（打印输出 Schema；0.1.1 起提供） |
 | `doctor` | `--schema`、`--mcp`、`--dump-vue-map <file>`、`--repair`（需 `--yes`） |
 | `symbol` | `--history`、`--expand` |
-| `references` | `--no-template`、`--depth <n>`、`--include-heuristic` |
+| `references` | `--no-template`、`--include-heuristic` |
 | `deps` | `--reverse`、`--type <style\|module\|file\|call>` |
 | `impact` | `--symbol <name>`、`--depth <n>`、`--no-template` |
 | `search` | `--type <kind>`、`--path <prefix\|glob>`、`--public` / `--internal` |
@@ -90,6 +90,14 @@ v1.24 对本章做了结构性重排（P2-01/P2-02），并修复 v1.23 中参�
 | `verify` | `--only <ids>`、`--dry-run`、`--purpose <text>` |
 | `print` | `<asset>`（必填，三选一）、`--client <dsh\|claude\|cursor>`（仅 mcp-config） |
 | `mcp` | `--watch`、`--read-only`、`--auto-bootstrap`、`--project <path>`（MCP 客户端从任意 cwd 拉起时指定项目根） |
+
+**1.0.0 实现口径（与上表差异）**：
+
+- `--cursor` 只由 `context` 消费；其它命令传入报 E00，不再做二次切片（避免"看似翻页、实际丢数据"）。
+- `--pager` / `--budget-hint` 未实现，显式报 E00；`--no-truncate` 只对 `context` 生效。
+- `references --depth` 已移除（`queryReferences` 没有深度展开实现），继续传入报 E00；需要传递闭包时使用 `impact --depth`。
+- 配置中的 `defaults.output.format/color/width` 会生效；`--format` 优先级最高。
+- 裸 `nex` 与 `nex help <未知命令>` 打印帮助并退出 64；`--help` / `-v` 仍为 0。
 | `test` | 未实现；设计参数为 `--fixtures <dir>`、`--project <name>`、`--scale <n>` |
 
 `build` / `update` 在 stderr 明确打印本次执行模式（`process-parallel` / `process-fallback` / `serial`）、实际并发上限、root 数与降级原因；`--quiet` 时不打印。JSON/lines 输出同时提供 `execution` 对象（`mode`、`concurrency`、`processWorkers`、`inProcessRoots`、`fallbackReason`、`workerPids`），`resources` 提供 `parentPeakRssMB` 与 `estimatedTotalPeakMB`。
@@ -163,7 +171,7 @@ nex search trim --path "src/utils/**" --type fn
 - 内部 Worker 入口（`dist/worker.js`）不是公开命令，也不在包 `exports` 中；`nex --help` 不列出。
 - 完整实施摘要与性能数据见 `24-implementation-status.md` §24.3 / §24.4。
 
-## 0.1.3 实现补充：路径输入基准（发版前修复）
+## 实现补充：路径输入基准（1.0.0）
 
 接受文件路径的命令（`deps`、`impact`、`preflight`、`postflight` 的目标路径）按固定顺序解释输入：
 

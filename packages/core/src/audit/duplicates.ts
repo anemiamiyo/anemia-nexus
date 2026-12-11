@@ -1,4 +1,5 @@
 import type { Coverage, Counts, StalenessState, SymbolRecord } from '../model.js';
+import type { SurfaceOwnership } from '../surface/types.js';
 import { nexusError } from '../errors.js';
 import { prepareContext, selectScope, type QueryOptions } from '../query/service.js';
 import { databasePath } from '../store/manifest.js';
@@ -17,6 +18,8 @@ import {
   SIMILARITY_RULES_VERSION,
 } from './similar.js';
 import type { RootStatus, WarningItem } from '../status.js';
+import { readSurface } from '../surface/store.js';
+import { buildSurfaceLookup, surfaceOwnershipOf } from '../surface/service.js';
 
 export interface DuplicateOptions extends QueryOptions {
   threshold?: number;
@@ -220,6 +223,12 @@ export async function runAuditDuplicates(options: DuplicateOptions): Promise<Dup
 
   const symbols: SymbolRecord[] = [];
   const modules = new Map<string, string | null>();
+  const surfaceByRoot = new Map<string, ReturnType<typeof buildSurfaceLookup>>();
+  const ownershipOf = (symbol: SymbolRecord): SurfaceOwnership => {
+    const lookup = surfaceByRoot.get(symbol.rootId);
+    if (lookup === undefined) return symbol.isPublic ? 'public' : 'internal';
+    return surfaceOwnershipOf(lookup, symbol.symbolId);
+  };
   const truncationReasons: string[] = [];
   let symbolsScanned = 0;
   let listingTruncated = false;
@@ -232,12 +241,24 @@ export async function runAuditDuplicates(options: DuplicateOptions): Promise<Dup
         continue;
       }
       stores.push(store);
+      // ANX-D17: scope uses Surface ownership, never `symbol.isPublic`.
+      const surfaceRead = readSurface(options.projectRoot, root.rootId);
+      if (surfaceRead.surface === null || !surfaceRead.matchesManifest) {
+        warnings.push({
+          code: 'E11',
+          message: `root ${root.rootId}: API Surface is unavailable (${surfaceRead.error ?? 'surface.json does not match manifest'}); duplicate scope falls back to module exports`,
+          severity: 'warning',
+        });
+        surfaceByRoot.set(root.rootId, buildSurfaceLookup(null));
+      } else {
+        surfaceByRoot.set(root.rootId, buildSurfaceLookup(surfaceRead.surface));
+      }
       const present = countSymbols(store);
       symbolsScanned += present;
       const listed = readAllSymbols(store, MAX_SYMBOLS);
       if (listed.length < present) listingTruncated = true;
       for (const symbol of listed) {
-        if (scope === 'public' && !symbol.isPublic) continue;
+        if (scope === 'public' && ownershipOf(symbol) !== 'public') continue;
         const key = `${root.rootId}\u0000${symbol.path}`;
         if (!modules.has(key)) modules.set(key, readOwnerModule(store, symbol.path));
         symbols.push(symbol);
@@ -312,8 +333,14 @@ export async function runAuditDuplicates(options: DuplicateOptions): Promise<Dup
     for (const [leftIndex, rightIndex] of pairs) {
       const left = symbols[leftIndex] as SymbolRecord;
       const right = symbols[rightIndex] as SymbolRecord;
-      const forward = scoreCandidate(left, right, moduleOf(left), moduleOf(right));
-      const reverse = scoreCandidate(right, left, moduleOf(right), moduleOf(left));
+      const forward = scoreCandidate(left, right, moduleOf(left), moduleOf(right), {
+        target: ownershipOf(left),
+        candidate: ownershipOf(right),
+      });
+      const reverse = scoreCandidate(right, left, moduleOf(right), moduleOf(left), {
+        target: ownershipOf(right),
+        candidate: ownershipOf(left),
+      });
       const score = Math.max(forward.score, reverse.score);
       if (score >= threshold) edges.push({ left: leftIndex, right: rightIndex, score });
     }
