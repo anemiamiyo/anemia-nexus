@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 
 import ts from 'typescript';
@@ -150,6 +151,30 @@ export function shadowCompilerOptions(
 }
 
 /**
+ * Volar emits `/// <reference types="…/@vue/language-core/types/*.d.ts" />`
+ * relative to the *original* `.vue` location. From a shadow tree at
+ * `.nexus/tmp/vue/<token>/<project-relative path>` that relative path escapes
+ * the real `node_modules` and TypeScript only finds the helpers on some
+ * platforms (the lookup is filesystem-dependent). When it misses, every
+ * `__VLS_*` helper is unresolved, `__VLS_ctx` degrades to `any`, and template
+ * member references silently disappear from the SCIP stream — i.e. real typed
+ * references would degrade to name-based `heuristic` edges depending on the
+ * host OS. Including the helper declarations explicitly keeps the shadow
+ * project deterministic on every platform.
+ */
+function templateHelperFiles(): string[] {
+  try {
+    const require = createRequire(import.meta.url);
+    const packageDir = path.dirname(require.resolve('@vue/language-core/package.json'));
+    return ['types/template-helpers.d.ts', 'types/props-fallback.d.ts']
+      .map((relative) => path.join(packageDir, relative))
+      .filter((file) => fs.existsSync(file));
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Materializes the shadow tree for one root (docs/04-architecture.md 4.1.1).
  * The directory lives under `.nexus/tmp/vue/<token>` and is deleted by the
  * caller on every path.
@@ -182,6 +207,7 @@ export function writeShadowProject(options: WriteShadowOptions): ShadowProject {
   }
 
   const files = [
+    ...templateHelperFiles(),
     ...options.tsconfigFileNames
       .filter((fileName) => !fileName.toLowerCase().endsWith('.vue'))
       .map((fileName) => path.resolve(fileName)),

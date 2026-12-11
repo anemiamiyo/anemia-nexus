@@ -34,6 +34,8 @@
 16. **配置拒绝未实现字段（1.0.0）**：`style.html: true` 与 `vue.typeResolver` 非空值在 `loadConfig` 直接报 E17。`references --depth` 移除（无深度展开实现），需要闭包时用 `impact --depth`。
 17. **MCP/CLI 契约（1.0.0）**：MCP 文本统一消毒（ANSI/控制符/换行伪造）；`status` root 校验 E16；`format` wire enum；`refresh roots`、`watchError`、`coverage.fileCoverage/unresolvedRate`、content budget；CLI 早错误 JSON、EPIPE、strict 数值、`--output-file` 错误码、子目录 `-v` 指纹、真实 buildFingerprint、SQLite 警告过滤（dist 通过拆分 chunk 保序）。详见 `docs/11`、`docs/14` §14.4。
 18. **临时文件与恢复（1.0.0）**：build 启动只清理超过 1 小时的 `.nexus/tmp` token 与原子写 `.tmp` 残留，结束只由各 root 清理自己的 token（并发安全）；recovery 区分 corrupt/invalid/retryable，build 遇到 corrupt→E07、invalid→E19、retryable→E08/E22/E10，不再带着损坏库继续构建。
+19. **Surface 构建产物镜像**：`package.json` 的 `exports` 指向 `dist/`（含通配子路径）而 `dist/` 不入索引时，按同一相对路径镜像回 `src/`（`.js` / `.d.ts` → `.ts` / `.tsx`）；仅当镜像文件已索引时采用，证据来源仍为 `package-exports`，并在 `surface.warnings` 记录镜像说明。详见 `docs/06` §6.1.2。
+20. **Vue 阴影项目确定性**：阴影 tsconfig 显式包含 `@vue/language-core` 的 `template-helpers.d.ts` / `props-fallback.d.ts`。Volar 生成的相对 `/// <reference types>` 在阴影目录下并非所有平台都能解析；缺失时 `__VLS_ctx` 退化为 `any`，模板属性引用会从 SCIP 中消失并降级为 `heuristic` 边。
 
 ## 24.3 性能实测摘要
 

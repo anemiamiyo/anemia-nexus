@@ -3,8 +3,9 @@
  * Dogfood gate (docs/24 §24.5): index `fixtures/local/anemia-ui` and assert the
  * release-blocking behaviours that unit fixtures cannot reproduce:
  *
- *   1. `exports` -> dist/ yields 0 Surface entries until `surface.entries` is set;
- *      once configured to `src/index.ts` the Surface recovers (>= 200 entries).
+ *   1. `exports` -> dist/ resolves to the indexed `src/` source automatically
+ *      (>= 200 Surface entries, `package-exports` evidence), and an explicit
+ *      `surface.entries` still gives the same public surface.
  *   2. Vue `<script>` dependencies under a nested root resolve (no not-found).
  *   3. A component library root reports sibling-root consumers as a blind spot and
  *      raises the impact risk above Low (docs/10 §10.1).
@@ -210,6 +211,29 @@ async function main() {
 
   const configPath = path.join(TARGET, '.nexus', 'nexus.config.json');
   const config = readJson(configPath);
+
+  // Build once with the shipped configuration: `package.json` exports point at
+  // `dist/`, so recovery must come from the `dist/` -> `src/` mirror, not from
+  // an explicit `surface.entries` override.
+  const auto = await loadConfig({ projectRoot: TARGET });
+  const autoBuild = await buildWorkspace({ projectRoot: TARGET, loadedConfig: auto });
+  check(
+    'build succeeds with build-output exports',
+    autoBuild.failedRoots.length === 0,
+    `failed=${autoBuild.failedRoots.join(',')}`,
+  );
+  const autoSurface = surface(path.join(TARGET, '.nexus', 'roots', 'anemia-ui', 'surface.json'));
+  check(
+    'build-output exports resolve to indexed source without configuration',
+    autoSurface.entries.length >= 200,
+    `entries=${autoSurface.entries.length}`,
+  );
+  check(
+    'build-output mirror is recorded in surface warnings',
+    autoSurface.warnings.some((warning) => warning.includes('resolved from indexed source')),
+    `sample=${autoSurface.warnings[0] ?? '-'}`,
+  );
+
   config.roots = { 'anemia-ui': { surface: { entries: ['src/index.ts'] } } };
   fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
 

@@ -337,39 +337,44 @@ describe('nested root surface paths', () => {
 
 describe('dist build-output exports (F24)', () => {
   it(
-    'explains how to point Surface at source and recovers once configured',
+    'resolves build-output exports from the indexed src source',
     { timeout: 180_000 },
     async () => {
       const fixture = await indexFixture('F24-dist-exports', 'f24-dist');
       try {
         const read = readSurface(fixture.directory, fixture.rootId);
         expect(read.error).toBeNull();
-        expect(read.surface?.entries).toHaveLength(0);
-        const warnings = read.surface?.warnings.join('\n') ?? '';
-        expect(warnings).toContain('exports target is not indexed: . -> ./dist/index.d.ts');
-        expect(warnings).toContain(
-          'exports wildcard matched no indexed file: ./components/* -> ./dist/components/*/index.d.ts',
+        const entries = read.surface?.entries ?? [];
+        // One record per (export, condition): `types` and `import` are separate
+        // contract branches (docs/06 6.1.1 rule 3).
+        expect(entries.map((entry) => entry.name).sort()).toEqual([
+          'alpha',
+          'alpha',
+          'beta',
+          'beta',
+          'gamma',
+          'gamma',
+        ]);
+        expect(new Set(entries.map((entry) => entry.entryPath))).toEqual(
+          new Set(['.', './components/button']),
         );
-        expect(warnings).toContain('API Surface is empty');
-        expect(warnings).toContain(`roots["${fixture.rootId}"].surface.entries: ["src/index.ts"]`);
-
-        const configPath = path.join(fixture.directory, '.nexus', 'nexus.config.json');
-        const config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
-        config.roots = { [fixture.rootId]: { surface: { entries: ['src/index.ts'] } } };
-        fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
-
-        const loaded = await loadConfig({ projectRoot: fixture.directory });
-        const build = await buildWorkspace({
-          projectRoot: fixture.directory,
-          loadedConfig: loaded,
-        });
-        expect(build.failedRoots).toEqual([]);
-
-        const after = readSurface(fixture.directory, fixture.rootId);
-        expect(after.matchesManifest).toBe(true);
-        const names = (after.surface?.entries ?? []).map((entry) => entry.name).sort();
-        expect(names).toEqual(['alpha', 'beta']);
-        expect(after.surface?.warnings.join('\n') ?? '').not.toContain('API Surface is empty');
+        expect(new Set(entries.map((entry) => entry.condition))).toEqual(
+          new Set(['import', 'types']),
+        );
+        for (const entry of entries) {
+          expect(entry.primaryEvidenceSource).toBe('package-exports');
+          expect(entry.symbolId).toMatch(/^s_/);
+        }
+        const warnings = read.surface?.warnings.join('\n') ?? '';
+        expect(warnings).toContain(
+          'exports target is build output, resolved from indexed source: . -> ./dist/index.d.ts',
+        );
+        expect(warnings).toContain(
+          'exports target is build output, resolved from indexed source: ./components/* -> ./dist/components/*/index.d.ts',
+        );
+        expect(warnings).toContain('exports target is build output');
+        expect(warnings).not.toContain('API Surface is empty');
+        expect(warnings).not.toContain('exports target is not indexed');
       } finally {
         cleanup(fixture.directory);
       }

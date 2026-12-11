@@ -250,7 +250,9 @@ describe('Surface degradation visibility (P1-5)', () => {
     const packageJson = JSON.parse(fs.readFileSync(packagePath, 'utf8')) as {
       exports: Record<string, unknown>;
     };
-    packageJson.exports = { '.': { types: './dist/index.d.ts', import: './dist/index.js' } };
+    // `lib/` is not mirrored to `src/` (only the conventional `dist/` layout is),
+    // so this stays a genuinely unresolvable build-output export.
+    packageJson.exports = { '.': { types: './lib/index.d.ts', import: './lib/index.js' } };
     fs.writeFileSync(packagePath, `${JSON.stringify(packageJson, null, 2)}\n`);
     const loaded = await loadConfig({ projectRoot: directory });
     const build = await buildWorkspace({ projectRoot: directory, loadedConfig: loaded });

@@ -96,7 +96,9 @@ describe('help, version and usage errors', () => {
 
 describe('lifecycle commands', () => {
   it('status is uninitialized and exits 0 without an index', async () => {
-    const directory = makeEmptyProject('cli-empty');
+    // Must live outside the repository: `findProjectRoot` intentionally walks up
+    // and would otherwise discover the initialized workspace root.
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nex-cli-empty-'));
     try {
       const result = await runCli(['status', '--format', 'json'], directory);
       expect(result.code).toBe(0);
@@ -359,7 +361,7 @@ describe('lifecycle commands', () => {
   });
 
   it('writes an explicit --output-file and leaves stdout empty', async () => {
-    const directory = makeEmptyProject('cli-output');
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nex-cli-output-'));
     try {
       const target = path.join(directory, 'out.json');
       const result = await runCli(

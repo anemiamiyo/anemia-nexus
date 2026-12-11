@@ -35,28 +35,76 @@ function hasWildcard(value: string): boolean {
 }
 
 /**
+ * Conventional build output root and its source counterpart. Component
+ * libraries publish `dist/**` built from `src/**`; the index only contains
+ * `src/**`, so an `exports` target under `dist/` must be mirrored back before it
+ * can be matched (docs/06-api-surface.md 6.1.2).
+ */
+const BUILD_OUTPUT_PREFIX = 'dist/';
+const SOURCE_PREFIX = 'src/';
+/** Build output File names we can map to a TypeScript source counterpart. */
+const BUILD_OUTPUT_FILE = /\.(?:js|mjs|cjs|d\.ts)$/;
+
+function mirrorBuildOutput(target: string): string | null {
+  const normalized = normalizeTarget(target);
+  if (!normalized.startsWith(BUILD_OUTPUT_PREFIX)) return null;
+  // Extensionless targets address a directory (e.g. `dist/components/*`), whose
+  // source counterpart is not a single file; leave those to explicit entries.
+  if (!BUILD_OUTPUT_FILE.test(normalized)) return null;
+  return `${SOURCE_PREFIX}${normalized.slice(BUILD_OUTPUT_PREFIX.length)}`;
+}
+
+/**
+ * Candidate indexed paths for one `exports` target. Besides the runtime
+ * `.js` -> `.ts`/`.tsx` convention this tries the `dist/` -> `src/` mirror,
+ * including declaration output (`dist/index.d.ts` -> `src/index.ts`).
+ */
+function targetCandidates(target: string): Array<{ path: string; mirrored: boolean }> {
+  const output: Array<{ path: string; mirrored: boolean }> = [];
+  const addExtensions = (value: string, mirrored: boolean): void => {
+    output.push({ path: value, mirrored });
+    if (value.endsWith('.d.ts')) {
+      const base = value.slice(0, -'.d.ts'.length);
+      output.push({ path: `${base}.ts`, mirrored }, { path: `${base}.tsx`, mirrored });
+      return;
+    }
+    if (value.endsWith('.js')) {
+      const base = value.slice(0, -3);
+      output.push({ path: `${base}.ts`, mirrored }, { path: `${base}.tsx`, mirrored });
+      return;
+    }
+    if (value.endsWith('.mjs') || value.endsWith('.cjs')) {
+      const base = value.slice(0, value.lastIndexOf('.'));
+      output.push({ path: `${base}.ts`, mirrored }, { path: `${base}.tsx`, mirrored });
+    }
+  };
+  addExtensions(target, false);
+  const mirror = mirrorBuildOutput(target);
+  if (mirror !== null) addExtensions(mirror, true);
+  return output;
+}
+
+interface ResolvedTarget {
+  file: string;
+  mirrored: boolean;
+}
+
+/**
  * Resolve one `exports` target against the scanned file set. Runtime targets
- * often point at build output (*.js); we only accept a target that is already
- * in the index, plus the conventional `.js` -> `.ts`/`.tsx` fallback. Anything
- * else is reported as a warning instead of being guessed.
+ * often point at build output (*.js / *.d.ts), and the indexed copy is the
+ * `src/**` TypeScript source; only a target that resolves to an indexed file is
+ * accepted. Anything else is reported as a warning instead of being guessed.
  */
 function resolveTargetFile(
   rootAbs: string,
   target: string,
   files: ReadonlySet<string>,
-): string | null {
-  const candidates = [target];
-  if (target.endsWith('.js')) {
-    candidates.push(`${target.slice(0, -3)}.ts`, `${target.slice(0, -3)}.tsx`);
-  } else if (target.endsWith('.mjs') || target.endsWith('.cjs')) {
-    const base = target.slice(0, target.lastIndexOf('.'));
-    candidates.push(`${base}.ts`, `${base}.tsx`);
-  }
-  for (const candidate of candidates) {
-    const absolute = path.resolve(rootAbs, candidate);
+): ResolvedTarget | null {
+  for (const candidate of targetCandidates(target)) {
+    const absolute = path.resolve(rootAbs, candidate.path);
     if (!isInside(rootAbs, absolute)) continue;
     const relative = path.relative(rootAbs, absolute).replaceAll('\\', '/');
-    if (files.has(relative)) return relative;
+    if (files.has(relative)) return { file: relative, mirrored: candidate.mirrored };
   }
   return null;
 }
@@ -161,25 +209,41 @@ export function parsePackageExports(
     for (const rawTarget of rawTargets) {
       const normalized = normalizeTarget(rawTarget.target);
       if (hasWildcard(normalized) || hasWildcard(subpath)) {
-        const pattern = normalized;
-        const starIndex = pattern.indexOf('*');
-        const prefix = starIndex === -1 ? pattern : pattern.slice(0, starIndex);
-        const suffix = starIndex === -1 ? '' : pattern.slice(starIndex + 1);
+        // Match the declared build-output pattern, then its indexed `src/**`
+        // mirror. Only an indexed source file may back a Surface entry.
+        const patterns = targetCandidates(normalized).map((candidate) => ({
+          pattern: candidate.path,
+          mirrored: candidate.mirrored,
+        }));
         const before = targets.length;
-        for (const file of files) {
-          if (!file.startsWith(prefix) || !file.endsWith(suffix)) continue;
-          const end = suffix === '' ? file.length : file.length - suffix.length;
-          const star = file.slice(prefix.length, end);
-          if (star === '') continue;
-          const concreteSubpath = subpath.replace('*', star);
-          const key = `${concreteSubpath}\u0000${rawTarget.condition ?? ''}\u0000${file}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          targets.push({
-            subpath: concreteSubpath,
-            file,
-            condition: rawTarget.condition,
-          });
+        for (const { pattern, mirrored } of patterns) {
+          const starIndex = pattern.indexOf('*');
+          // A concrete target cannot enumerate wildcard subpaths; matching by
+          // prefix would invent stars, so only wildcard patterns are expanded.
+          if (starIndex === -1) continue;
+          const prefix = pattern.slice(0, starIndex);
+          const suffix = pattern.slice(starIndex + 1);
+          const matchedBefore = targets.length;
+          for (const file of files) {
+            if (!file.startsWith(prefix) || !file.endsWith(suffix)) continue;
+            const end = suffix === '' ? file.length : file.length - suffix.length;
+            const star = file.slice(prefix.length, end);
+            if (star === '') continue;
+            const concreteSubpath = subpath.replace('*', star);
+            const key = `${concreteSubpath}\u0000${rawTarget.condition ?? ''}\u0000${file}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            targets.push({
+              subpath: concreteSubpath,
+              file,
+              condition: rawTarget.condition,
+            });
+          }
+          if (mirrored && targets.length > matchedBefore) {
+            warnings.push(
+              `exports target is build output, resolved from indexed source: ${subpath} -> ${rawTarget.target} (source mirror ${pattern})`,
+            );
+          }
         }
         if (targets.length === before) {
           warnings.push(
@@ -188,15 +252,20 @@ export function parsePackageExports(
         }
         continue;
       }
-      const file = resolveTargetFile(rootAbs, normalized, files);
-      if (file === null) {
+      const resolved = resolveTargetFile(rootAbs, normalized, files);
+      if (resolved === null) {
         warnings.push(`exports target is not indexed: ${subpath} -> ${rawTarget.target}`);
         continue;
       }
-      const key = `${subpath}\u0000${rawTarget.condition ?? ''}\u0000${file}`;
+      if (resolved.mirrored) {
+        warnings.push(
+          `exports target is build output, resolved from indexed source: ${subpath} -> ${rawTarget.target} (source mirror ${resolved.file})`,
+        );
+      }
+      const key = `${subpath}\u0000${rawTarget.condition ?? ''}\u0000${resolved.file}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      targets.push({ subpath, file, condition: rawTarget.condition });
+      targets.push({ subpath, file: resolved.file, condition: rawTarget.condition });
     }
   }
   return { targets, warnings, packageName, packageVersion, hasExports: true };

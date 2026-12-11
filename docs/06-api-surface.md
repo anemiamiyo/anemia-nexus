@@ -50,7 +50,7 @@ manual-override > package-exports > explicit-entry > barrel-derived > internal
 
 规则：`isTypeOnly = true` 的符号删除时，属于 **breaking**（对 TS 消费方是类型级破坏）；`runtimePresent = false` 但被 `import { x }`（非 `import type`）使用，属于**消费方代码问题**，工具只报告不改。api-diff 必须同时输出"类型级差分"与"运行时级差分"两栏，不得只给一个"导出消失"。
 
-### 6.1.2 构建产物布局与 Surface 入口（发版前修复，2026-12-10）
+### 6.1.2 构建产物布局与 Surface 入口（自动镜像源码）
 
 组件库把 `exports` 指向构建产物是常见布局：
 
@@ -63,7 +63,21 @@ manual-override > package-exports > explicit-entry > barrel-derived > internal
 }
 ```
 
-索引不收录 `dist/`，因此该 root 的 API Surface 默认为 **0 条**。这不是静默错误：`nex status` / `nex doctor` / `nex build` 会明确告警，并给出可直接复制的修复建议：
+索引不收录 `dist/`，因此 `exports` 的原始目标不可直接解析。工具会把**位于 `dist/` 下的目标按同一相对路径镜像回 `src/`**，只有镜像目标真实存在于索引时才接受：
+
+| 声明目标 | 镜像候选 |
+|---|---|
+| `./dist/index.js` | `src/index.ts` / `src/index.tsx` |
+| `./dist/index.d.ts` | `src/index.ts` / `src/index.tsx` |
+| `./dist/components/*/index.js` | `src/components/*/index.ts` / `.tsx` |
+
+镜像成功时 `SurfaceEntry` 仍以 `package-exports` 作为证据来源（`package.json` 的 `exports` 就是契约，`dist/` 只是其发布形态），并在 `surface.warnings` 中记录一条可审计说明：
+
+```text
+exports target is build output, resolved from indexed source: . -> ./dist/index.d.ts (source mirror src/index.ts)
+```
+
+若镜像后仍找不到已索引文件，则保留原有行为并告警：
 
 ```text
 surface: warn 0 public entries; exports target is not indexed: . -> ./dist/index.d.ts
@@ -71,7 +85,7 @@ API Surface is empty: package.json "exports" points at build output and no targe
 Point the Surface at source instead, e.g. .nexus/nexus.config.json -> roots["ui"].surface.entries: ["src/index.ts"]
 ```
 
-处理方式是在配置中显式声明源码入口：
+此时仍可在配置中显式声明源码入口：
 
 ```json
 {
@@ -86,7 +100,7 @@ Point the Surface at source instead, e.g. .nexus/nexus.config.json -> roots["ui"
 1. `surface.entries` 的路径相对**所属 root**（上例中 `ui` 的 root 目录），不是项目根；嵌套 root 也不写 `packages/ui/...` 前缀。
 2. 通配子路径（`"./components/*"`）在所有已索引文件都不匹配时同样告警（`exports wildcard matched no indexed file`），不静默跳过。
 3. 0 条时 `nex api-snapshot` 拒绝写入基线（E19），避免把空 Surface 固化成"绿色差分"。
-4. 本版**不做**自动回退到 `source` / `types`：自动猜测会改变 `evidenceSource`，而它进入 `surfaceHash`（6.3），等于未经评审的契约变更。若要提供，应按 20 章评审后以显式开关（如 `surface.resolveBuildOutput`）落地，并把解析方式写入条目证据。
+4. 自动回退只做 `dist/` → `src/` 的同路径镜像，且仅针对 `.js` / `.mjs` / `.cjs` / `.d.ts` 这类文件目标（无扩展名的目录目标交由显式 `surface.entries`），不做任意猜测（例如 `lib/`、`esm/` 或改写文件名）；镜像结果进入 `surfaceHash`，证据来源仍为 `package-exports`，并由 `surface.warnings` 记录。
 
 ## 6.2 Surface 条目
 
